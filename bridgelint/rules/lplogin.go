@@ -392,15 +392,7 @@ func (nf *notFoundFlow) findLocal(fn *ast.FuncDecl, v *types.Var, depth int) ast
 	return nil
 }
 
-type kindState uint8
-
-const (
-	kindUnknown kindState = iota
-	kindTagged
-	kindUntagged
-)
-
-// kindFlow implements LP012: it follows the values a login method returns to the RespError they were
+// kindFlow implements LP012: it follows the values a login method returns to the RespErrors they were
 // built from, and reports the ones built without a login error kind.
 type kindFlow struct {
 	pass       *analysis.Pass
@@ -411,6 +403,13 @@ type kindFlow struct {
 	depth      int
 	reassigned map[*types.Var]bool
 	reported   map[ast.Node]bool
+}
+
+// kindFrame is a function being followed, with the arguments its parameters were called with.
+type kindFrame struct {
+	fn     *ast.FuncDecl
+	args   map[*types.Var]ast.Expr
+	caller *kindFrame
 }
 
 // newKindFlow returns nil when the pinned mautrix has no LoginErrorKind, or when the package sets the
@@ -465,50 +464,146 @@ func newKindFlow(pass *analysis.Pass, pi *pkgInfo) *kindFlow {
 }
 
 func (kf *kindFlow) check(fd *ast.FuncDecl) {
-	sig := funcType(kf.info, fd)
-	idx := errorResultIndex(sig)
+	idx := errorResultIndex(funcType(kf.info, fd))
 	if idx < 0 || isTestFile(kf.pass, fd) {
 		return
 	}
-	inspectFunc(fd.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok || len(ret.Results) != sig.Results().Len() {
-			return true
+	fr := &kindFrame{fn: fd}
+	for _, value := range kf.returnedValues(fd, idx) {
+		for _, origin := range kf.findReturned(fr, value, idx, kf.depth) {
+			if kf.reported[origin] {
+				continue
+			}
+			kf.reported[origin] = true
+			where := ""
+			if origin.Pos() < value.Pos() || origin.End() > value.End() {
+				where = " at " + shortPos(kf.pass.Fset, value)
+			}
+			report(kf.pass, origin, LP012, fmt.Sprintf("RespError returned from login method %s%s has no LoginErrorKind; set it in the literal or chain WithLoginErrorKind(mautrix.LoginErrorKind...) so clients and analytics can tell what caused the failure", fd.Name.Name, where))
 		}
-		state, origin := kf.find(fd, ret.Results[idx], kf.depth)
-		if state != kindUntagged || kf.reported[origin] {
-			return true
-		}
-		kf.reported[origin] = true
-		where := ""
-		if origin.Pos() < ret.Pos() || origin.End() > ret.End() {
-			where = " at " + shortPos(kf.pass.Fset, ret)
-		}
-		report(kf.pass, origin, LP012, fmt.Sprintf("RespError returned from login method %s%s has no LoginErrorKind; set it in the literal or chain WithLoginErrorKind(mautrix.LoginErrorKind...) so clients and analytics can tell what caused the failure", fd.Name.Name, where))
-		return true
-	})
+	}
 }
 
-// find returns whether e is a RespError with a login error kind, one without, or not known to be either,
-// and for one without, the expression it was built from. fn is the function e is in, for following local
-// variables.
-func (kf *kindFlow) find(fn *ast.FuncDecl, e ast.Expr, depth int) (kindState, ast.Node) {
+// returnedValues returns the expressions fn returns as result idx, and what deferred closures assign to
+// it. When a deferred closure replaces every non-nil error (unconditionally, or under only an
+// `err != nil` check), the return statements aren't followed.
+func (kf *kindFlow) returnedValues(fn *ast.FuncDecl, idx int) []ast.Expr {
+	sig := funcType(kf.info, fn)
+	if sig == nil || idx >= sig.Results().Len() {
+		return nil
+	}
+	named := sig.Results().At(idx)
+	isNamed := func(e ast.Expr) bool {
+		id, ok := unparen(e).(*ast.Ident)
+		return ok && named.Name() != "" && kf.info.Uses[id] == named
+	}
+	var values []ast.Expr
+	replaced := false
+	inspectFunc(fn.Body, func(n ast.Node) bool {
+		d, ok := n.(*ast.DeferStmt)
+		if !ok {
+			return true
+		}
+		lit, ok := d.Call.Fun.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		var stack []ast.Node
+		ast.Inspect(lit.Body, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			stack = append(stack, n)
+			as, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for i, lhs := range as.Lhs {
+				if !isNamed(lhs) {
+					continue
+				}
+				if len(as.Lhs) == len(as.Rhs) {
+					values = append(values, as.Rhs[i])
+				}
+				if kf.replacesEveryError(stack, isNamed) {
+					replaced = true
+				}
+			}
+			return true
+		})
+		return true
+	})
+	if replaced {
+		return values
+	}
+	inspectFunc(fn.Body, func(n ast.Node) bool {
+		ret, ok := n.(*ast.ReturnStmt)
+		switch {
+		case !ok:
+		case len(ret.Results) == sig.Results().Len():
+			values = append(values, ret.Results[idx])
+		case len(ret.Results) == 1:
+			values = append(values, ret.Results[0])
+		}
+		return true
+	})
+	return values
+}
+
+// replacesEveryError reports whether the last node of path, from the body of a deferred closure, runs for
+// every non-nil error: it's only nested in blocks and in the body of `if err != nil`.
+func (kf *kindFlow) replacesEveryError(path []ast.Node, isNamed func(ast.Expr) bool) bool {
+	for i, n := range path[:len(path)-1] {
+		switch x := n.(type) {
+		case *ast.BlockStmt:
+		case *ast.IfStmt:
+			cond, ok := unparen(x.Cond).(*ast.BinaryExpr)
+			if x.Init != nil || !ok || cond.Op != token.NEQ || path[i+1] != x.Body {
+				return false
+			}
+			isNil := func(e ast.Expr) bool {
+				id, ok := unparen(e).(*ast.Ident)
+				return ok && kf.info.Uses[id] == types.Universe.Lookup("nil")
+			}
+			if !(isNamed(cond.X) && isNil(cond.Y) || isNamed(cond.Y) && isNil(cond.X)) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// findReturned is find for a value returned as result idx, which may be a call returning every result.
+func (kf *kindFlow) findReturned(fr *kindFrame, value ast.Expr, idx, depth int) []ast.Node {
+	if call, ok := unparen(value).(*ast.CallExpr); ok {
+		if tuple, ok := kf.info.TypeOf(call).(*types.Tuple); ok && idx < tuple.Len() {
+			return kf.findResult(fr, call, idx, depth)
+		}
+	}
+	return kf.find(fr, value, depth)
+}
+
+// find returns the expressions e may have been built from that are RespErrors without a login error
+// kind.
+func (kf *kindFlow) find(fr *kindFrame, e ast.Expr, depth int) []ast.Node {
 	info := kf.info
 	e = unparen(e)
 	switch x := e.(type) {
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
-			return kf.find(fn, x.X, depth)
+			return kf.find(fr, x.X, depth)
 		}
 	case *ast.CompositeLit:
 		if isRespErrorType(info.TypeOf(x)) {
-			if _, ok := parseRespErrLit(info, x).fields["LoginErrorKind"]; ok {
-				return kindTagged, nil
+			if _, ok := parseRespErrLit(info, x).fields["LoginErrorKind"]; !ok {
+				return []ast.Node{x}
 			}
-			return kindUntagged, x
 		}
 	case *ast.CallExpr:
-		return kf.findCall(fn, x, depth)
+		return kf.findCall(fr, x, depth)
 	case *ast.Ident, *ast.SelectorExpr:
 		var id *ast.Ident
 		if sel, ok := x.(*ast.SelectorExpr); ok {
@@ -518,63 +613,75 @@ func (kf *kindFlow) find(fn *ast.FuncDecl, e ast.Expr, depth int) (kindState, as
 		}
 		v, ok := info.Uses[id].(*types.Var)
 		if !ok || v.Pkg() == nil || v.IsField() || kf.visiting[v] {
-			return kindUnknown, nil
+			return nil
 		}
 		if v.Pkg().Path() == pathMautrix && v.Parent() == v.Pkg().Scope() {
 			if isRespErrorType(v.Type()) {
-				return kindUntagged, x
+				return []ast.Node{x}
 			}
-			return kindUnknown, nil
+			return nil
 		}
 		// bridgev2's own errors are tagged, or left untagged, by the framework.
 		if v.Pkg() != kf.pass.Pkg {
-			return kindUnknown, nil
+			return nil
 		}
 		kf.visiting[v] = true
 		defer delete(kf.visiting, v)
 		if v.Parent() == v.Pkg().Scope() {
 			if kf.reassigned[v] {
-				return kindUnknown, nil
+				return nil
 			}
 			ef := &errFlow{pi: kf.pi, info: info}
 			if init := ef.pkgVarInit(v); init != nil {
 				return kf.find(nil, init, depth)
 			}
-			return kindUnknown, nil
+			return nil
 		}
-		value, call, idx := singleAssignment(info, fn, v)
-		switch {
-		case value != nil:
-			return kf.find(fn, value, depth)
-		case call != nil:
-			if callee := kf.pi.declOf(call); callee != nil {
-				return kf.findResult(callee, idx, depth)
+		if fr == nil {
+			return nil
+		}
+		values, calls, ok := localValues(info, fr.fn, v)
+		if !ok {
+			return nil
+		}
+		if arg, isParam := fr.args[v]; isParam {
+			if len(values) > 0 || len(calls) > 0 {
+				return nil
 			}
+			return kf.find(fr.caller, arg, depth)
 		}
+		var out []ast.Node
+		for _, value := range values {
+			out = append(out, kf.find(fr, value, depth)...)
+		}
+		for _, c := range calls {
+			out = append(out, kf.findResult(fr, c.call, c.idx, depth)...)
+		}
+		return out
 	}
-	return kindUnknown, nil
+	return nil
 }
 
-func (kf *kindFlow) findCall(fn *ast.FuncDecl, call *ast.CallExpr, depth int) (kindState, ast.Node) {
+func (kf *kindFlow) findCall(fr *kindFrame, call *ast.CallExpr, depth int) []ast.Node {
 	info := kf.info
 	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
 		if len(call.Args) == 1 {
-			return kf.find(fn, call.Args[0], depth)
+			return kf.find(fr, call.Args[0], depth)
 		}
-		return kindUnknown, nil
+		return nil
 	}
 	obj := calleeObj(info, call)
 	switch {
 	case isPkgFunc(obj, pathBridgev2, "WrapRespErr") && len(call.Args) == 2:
-		return kf.find(fn, call.Args[1], depth)
+		return kf.find(fr, call.Args[1], depth)
 	case isPkgFunc(obj, pathBridgev2, "WrapRespErrManual"):
-		return kindUntagged, call
+		return []ast.Node{call}
 	case isPkgFunc(obj, "fmt", "Errorf") && len(call.Args) > 0:
 		// errors.As finds the first wrapped error, in argument order, so a later one is only what's sent
 		// when the first isn't a RespError, which can't be told here.
 		format, ok := constString(info, call.Args[0])
 		if !ok {
-			return kindUnknown, nil
+			return nil
 		}
 		first := -1
 		for _, i := range wrapVerbArgs(format) {
@@ -583,46 +690,132 @@ func (kf *kindFlow) findCall(fn *ast.FuncDecl, call *ast.CallExpr, depth int) (k
 			}
 		}
 		if first < 0 {
-			return kindUnknown, nil
+			return nil
 		}
-		return kf.find(fn, call.Args[first+1], depth)
+		return kf.find(fr, call.Args[first+1], depth)
 	}
 	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && isRespErrorType(info.TypeOf(sel.X)) && isRespErrorType(info.TypeOf(call)) {
 		if sel.Sel.Name == "WithLoginErrorKind" {
-			return kindTagged, nil
+			return nil
 		}
-		return kf.find(fn, sel.X, depth)
+		return kf.find(fr, sel.X, depth)
 	}
-	callee := kf.pi.declOf(call)
-	if callee == nil {
-		return kindUnknown, nil
+	sig, ok := info.TypeOf(call.Fun).(*types.Signature)
+	if !ok || sig.Results().Len() == 0 {
+		return nil
 	}
-	sig := funcType(info, callee)
-	if sig == nil || sig.Results().Len() == 0 {
-		return kindUnknown, nil
-	}
-	return kf.findResult(callee, sig.Results().Len()-1, depth)
+	return kf.findResult(fr, call, sig.Results().Len()-1, depth)
 }
 
-// findResult follows a same-package helper only when every non-nil value it returns as result idx is a
-// RespError without a kind, so a mapper with a tagged or unknown branch isn't reported for its other
-// branches.
-func (kf *kindFlow) findResult(callee *ast.FuncDecl, idx, depth int) (kindState, ast.Node) {
-	if depth <= 0 || kf.visitingFn[callee] {
-		return kindUnknown, nil
+// findResult follows every value a same-package function returns as result idx, with its parameters
+// bound to the call's arguments.
+func (kf *kindFlow) findResult(fr *kindFrame, call *ast.CallExpr, idx, depth int) []ast.Node {
+	callee := kf.pi.declOf(call)
+	if callee == nil || depth <= 0 || kf.visitingFn[callee] {
+		return nil
+	}
+	sig := funcType(kf.info, callee)
+	if sig == nil || idx >= sig.Results().Len() {
+		return nil
+	}
+	if rt := sig.Results().At(idx).Type(); !isErrorInterface(rt) && !isRespErrorType(rt) {
+		return nil
 	}
 	kf.visitingFn[callee] = true
 	defer delete(kf.visitingFn, callee)
-	origin := everyReturn(kf.info, callee, idx, func(e ast.Expr) ast.Node {
-		if state, origin := kf.find(callee, e, depth-1); state == kindUntagged {
-			return origin
+	inner := &kindFrame{fn: callee, args: map[*types.Var]ast.Expr{}, caller: fr}
+	if !sig.Variadic() && sig.Params().Len() == len(call.Args) {
+		for i := 0; i < sig.Params().Len(); i++ {
+			inner.args[sig.Params().At(i)] = call.Args[i]
 		}
-		return nil
-	})
-	if origin == nil {
-		return kindUnknown, nil
 	}
-	return kindUntagged, origin
+	var out []ast.Node
+	for _, value := range kf.returnedValues(callee, idx) {
+		out = append(out, kf.findReturned(inner, value, idx, depth-1)...)
+	}
+	return out
+}
+
+type resultOf struct {
+	call *ast.CallExpr
+	idx  int
+}
+
+// localValues returns every value assigned to the local variable v in fn, including in closures. It
+// returns false when v can change in a way that isn't an assignment of a value: through its address, in
+// a range clause, or in an assignment that uses v itself, like v = v.WithLoginErrorKind(...).
+func localValues(info *types.Info, fn *ast.FuncDecl, v *types.Var) (values []ast.Expr, calls []resultOf, ok bool) {
+	if fn == nil || fn.Body == nil {
+		return nil, nil, false
+	}
+	isV := func(e ast.Expr) bool {
+		id, ok := unparen(e).(*ast.Ident)
+		return ok && (info.Uses[id] == v || info.Defs[id] == v)
+	}
+	usesV := func(e ast.Expr) bool {
+		found := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && info.Uses[id] == v {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	ok = true
+	check := func(lhs, rhs []ast.Expr) {
+		for i, l := range lhs {
+			if !isV(l) {
+				continue
+			}
+			switch {
+			case len(lhs) == len(rhs):
+				if usesV(rhs[i]) {
+					ok = false
+				}
+				values = append(values, rhs[i])
+			case len(rhs) == 1:
+				c, isCall := unparen(rhs[0]).(*ast.CallExpr)
+				if !isCall || usesV(c) {
+					ok = false
+					continue
+				}
+				calls = append(calls, resultOf{c, i})
+			case len(rhs) != 0:
+				ok = false
+			}
+		}
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			if x.Tok != token.ASSIGN && x.Tok != token.DEFINE {
+				for _, l := range x.Lhs {
+					if isV(l) {
+						ok = false
+					}
+				}
+				return true
+			}
+			check(x.Lhs, x.Rhs)
+		case *ast.ValueSpec:
+			lhs := make([]ast.Expr, len(x.Names))
+			for i, name := range x.Names {
+				lhs[i] = name
+			}
+			check(lhs, x.Values)
+		case *ast.RangeStmt:
+			if x.Key != nil && isV(x.Key) || x.Value != nil && isV(x.Value) {
+				ok = false
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && isV(x.X) {
+				ok = false
+			}
+		}
+		return true
+	})
+	return values, calls, ok
 }
 
 // everyReturn returns the first node match finds in result idx of callee's returns, provided it finds one

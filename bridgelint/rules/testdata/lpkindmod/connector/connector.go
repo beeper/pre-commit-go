@@ -18,9 +18,17 @@ var (
 	ErrBannedTagged = bridgev2.WrapRespErr(errors.New("banned"), mautrix.MForbidden.WithLoginErrorKind(mautrix.LoginErrorKindUserInput))
 	ErrChallenge    = bridgev2.RespError{ErrCode: "FI.MAU.EX.CHALLENGE", Err: "Challenge required", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
 	ErrUpstream     = bridgev2.RespError{ErrCode: "FI.MAU.EX.UPSTREAM", Err: "Server error", StatusCode: http.StatusInternalServerError}
-	ErrMapped       = bridgev2.RespError{ErrCode: "FI.MAU.EX.MAPPED", Err: "Mapped", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrMixed        = bridgev2.RespError{ErrCode: "FI.MAU.EX.MIXED", Err: "Mixed", StatusCode: http.StatusBadRequest}
-	ErrPassedOn     = bridgev2.RespError{ErrCode: "FI.MAU.EX.PASSED_ON", Err: "Passed on", StatusCode: http.StatusBadRequest}
+	ErrMapped       = bridgev2.RespError{ErrCode: "FI.MAU.EX.MAPPED", Err: "Mapped", StatusCode: http.StatusBadRequest}       // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrMixed        = bridgev2.RespError{ErrCode: "FI.MAU.EX.MIXED", Err: "Mixed", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrPassedOn     = bridgev2.RespError{ErrCode: "FI.MAU.EX.PASSED_ON", Err: "Passed on", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrParam        = bridgev2.RespError{ErrCode: "FI.MAU.EX.PARAM", Err: "Param", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrSwitched     = bridgev2.RespError{ErrCode: "FI.MAU.EX.SWITCHED", Err: "Switched", StatusCode: http.StatusBadRequest}   // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrTuple        = bridgev2.RespError{ErrCode: "FI.MAU.EX.TUPLE", Err: "Tuple", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrSelfTagged   = bridgev2.RespError{ErrCode: "FI.MAU.EX.SELF_TAGGED", Err: "Self tagged", StatusCode: http.StatusBadRequest}
+	ErrReplaced     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REPLACED", Err: "Replaced by the deferred mapper", StatusCode: http.StatusBadRequest}
+	ErrDeferMapped  = bridgev2.RespError{ErrCode: "FI.MAU.EX.DEFER_MAPPED", Err: "Deferred mapper", StatusCode: http.StatusBadRequest}              // want `LP012: RespError returned from login method Start at connector.go:\d+ has no LoginErrorKind`
+	ErrKeptByDefer  = bridgev2.RespError{ErrCode: "FI.MAU.EX.KEPT_BY_DEFER", Err: "Kept by the deferred mapper", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method Start at connector.go:\d+ has no LoginErrorKind`
+	ErrProvisioning = bridgev2.RespError{ErrCode: "FI.MAU.EX.PROVISIONING", Err: "Provisioning", StatusCode: http.StatusBadRequest}
 	ErrReassigned   = bridgev2.RespError{ErrCode: "FI.MAU.EX.REASSIGNED", Err: "Reassigned", StatusCode: http.StatusBadRequest}
 	ErrUnknownUser  = bridgev2.RespError{ErrCode: "FI.MAU.EX.UNKNOWN_USER", Err: "Unknown user", StatusCode: http.StatusBadRequest}
 	ErrLocal        = bridgev2.RespError{ErrCode: "FI.MAU.EX.LOCAL", Err: "Local", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
@@ -92,6 +100,20 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		return nil, mapMixed(err)
 	case "passing mapper":
 		return nil, mapPassingOn(err)
+	case "param":
+		return nil, loginFailure(ErrParam, err)
+	case "param tagged":
+		return nil, loginFailure(ErrBadCode, err)
+	case "switched local":
+		return nil, mapSwitched(err)
+	case "self tagged":
+		re := ErrSelfTagged
+		if input["kind"] != "" {
+			re = re.WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
+		}
+		return nil, re
+	case "tuple":
+		return p.next(ctx)
 	case "reassigned":
 		return nil, ErrReassigned
 	case "local":
@@ -124,10 +146,75 @@ func mapPassingOn(err error) error { // want mapPassingOn:".*"
 	return err
 }
 
+func (p *PasswordLogin) next(ctx context.Context) (*bridgev2.LoginStep, error) { // want next:".*"
+	return nil, ErrTuple
+}
+
+func loginFailure(resp bridgev2.RespError, err error) error { // want loginFailure:".*"
+	return fmt.Errorf("%w: %w", resp.WithMessage(err.Error()), err)
+}
+
+func mapSwitched(err error) error { // want mapSwitched:".*"
+	var mapped bridgev2.RespError
+	switch {
+	case errors.Is(err, context.Canceled):
+		mapped = ErrSwitched
+	case errors.Is(err, context.DeadlineExceeded):
+		mapped = ErrBadCode
+	default:
+		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Request failed")) // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	}
+	return fmt.Errorf("%w: %w", mapped, err)
+}
+
+type QRLogin struct{}
+
+var _ bridgev2.LoginProcess = (*QRLogin)(nil)
+
+func (q *QRLogin) Start(ctx context.Context) (step *bridgev2.LoginStep, retErr error) { // want Start:".*"
+	defer func() {
+		if retErr != nil {
+			retErr = mapDeferred(retErr)
+		}
+	}()
+	return nil, ErrReplaced
+}
+
+func (q *QRLogin) Cancel() {}
+
+type CookieLogin struct{}
+
+var _ bridgev2.LoginProcess = (*CookieLogin)(nil)
+
+func (c *CookieLogin) Start(ctx context.Context) (step *bridgev2.LoginStep, retErr error) { // want Start:".*"
+	defer func() {
+		if errors.Is(retErr, context.Canceled) {
+			retErr = bridgev2.ErrLoginCancelled
+		}
+	}()
+	return nil, ErrKeptByDefer
+}
+
+func (c *CookieLogin) Cancel() {}
+
+func mapDeferred(err error) error { // want mapDeferred:".*"
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrDeferMapped, err)
+}
+
+func mapProvisioning(err error) error { // want mapProvisioning:".*"
+	return fmt.Errorf("%w: %w", ErrProvisioning, err)
+}
+
 type Client struct{}
 
 var _ bridgev2.NetworkAPI = (*Client)(nil)
 
 func (c *Client) ResolveIdentifier(ctx context.Context, identifier string, createChat bool) (*bridgev2.ResolveIdentifierResponse, error) { // want ResolveIdentifier:".*"
-	return nil, ErrUnknownUser
+	if identifier == "" {
+		return nil, ErrUnknownUser
+	}
+	return nil, mapProvisioning(errors.New("unknown user"))
 }
