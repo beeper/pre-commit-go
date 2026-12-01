@@ -743,7 +743,8 @@ type resultOf struct {
 
 // localValues returns every value assigned to the local variable v in fn, including in closures. It
 // returns false when v can change in a way that isn't an assignment of a value: through its address, in
-// a range clause, or in an assignment that uses v itself, like v = v.WithLoginErrorKind(...).
+// a range clause, or in an assignment that uses v itself, like v = v.WithLoginErrorKind(...), other than
+// a chain of RespError methods that keep the kind.
 func localValues(info *types.Info, fn *ast.FuncDecl, v *types.Var) (values []ast.Expr, calls []resultOf, ok bool) {
 	if fn == nil || fn.Body == nil {
 		return nil, nil, false
@@ -762,6 +763,20 @@ func localValues(info *types.Info, fn *ast.FuncDecl, v *types.Var) (values []ast
 		})
 		return found
 	}
+	// v = v.WithMessage(...) keeps whatever kind v already had.
+	keepsKind := func(e ast.Expr) bool {
+		for {
+			call, ok := unparen(e).(*ast.CallExpr)
+			if !ok {
+				return isV(e)
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name == "WithLoginErrorKind" || !isRespErrorType(info.TypeOf(sel.X)) || !isRespErrorType(info.TypeOf(call)) {
+				return false
+			}
+			e = sel.X
+		}
+	}
 	ok = true
 	check := func(lhs, rhs []ast.Expr) {
 		for i, l := range lhs {
@@ -770,6 +785,9 @@ func localValues(info *types.Info, fn *ast.FuncDecl, v *types.Var) (values []ast
 			}
 			switch {
 			case len(lhs) == len(rhs):
+				if keepsKind(rhs[i]) {
+					continue
+				}
 				if usesV(rhs[i]) {
 					ok = false
 				}

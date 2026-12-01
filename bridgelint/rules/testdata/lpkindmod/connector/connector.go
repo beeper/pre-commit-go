@@ -24,6 +24,8 @@ var (
 	ErrParam        = bridgev2.RespError{ErrCode: "FI.MAU.EX.PARAM", Err: "Param", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
 	ErrSwitched     = bridgev2.RespError{ErrCode: "FI.MAU.EX.SWITCHED", Err: "Switched", StatusCode: http.StatusBadRequest}   // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
 	ErrTuple        = bridgev2.RespError{ErrCode: "FI.MAU.EX.TUPLE", Err: "Tuple", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrDefault      = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error"))                                      // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrRejected     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REJECTED", Err: "Rejected", StatusCode: http.StatusBadRequest}   // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
 	ErrSelfTagged   = bridgev2.RespError{ErrCode: "FI.MAU.EX.SELF_TAGGED", Err: "Self tagged", StatusCode: http.StatusBadRequest}
 	ErrReplaced     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REPLACED", Err: "Replaced by the deferred mapper", StatusCode: http.StatusBadRequest}
 	ErrDeferMapped  = bridgev2.RespError{ErrCode: "FI.MAU.EX.DEFER_MAPPED", Err: "Deferred mapper", StatusCode: http.StatusBadRequest}              // want `LP012: RespError returned from login method Start at connector.go:\d+ has no LoginErrorKind`
@@ -106,6 +108,8 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		return nil, loginFailure(ErrBadCode, err)
 	case "switched local":
 		return nil, mapSwitched(err)
+	case "message updated":
+		return nil, mapUpdated(err, input["reason"])
 	case "self tagged":
 		re := ErrSelfTagged
 		if input["kind"] != "" {
@@ -163,6 +167,18 @@ func mapSwitched(err error) error { // want mapSwitched:".*"
 		mapped = ErrBadCode
 	default:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Request failed")) // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	}
+	return fmt.Errorf("%w: %w", mapped, err)
+}
+
+func mapUpdated(err error, reason string) error { // want mapUpdated:".*"
+	mapped := ErrDefault
+	switch {
+	case errors.Is(err, context.Canceled):
+		mapped = ErrBadCode
+	case reason != "":
+		mapped = ErrRejected
+		mapped = mapped.WithMessage("%s", reason)
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
 }
