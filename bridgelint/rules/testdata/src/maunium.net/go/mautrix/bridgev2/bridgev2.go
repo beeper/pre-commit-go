@@ -52,6 +52,14 @@ type RespError mautrix.RespError
 
 func (re RespError) Error() string { return re.Err }
 
+func (re RespError) WithMessage(msg string, args ...any) RespError { re.Err = msg; return re }
+
+var (
+	ErrLoginCancelled    = RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_CANCELLED", Err: "Login process was cancelled", StatusCode: 410}
+	ErrLoginTimedOut     = RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_TIMED_OUT", Err: "Login process timed out", StatusCode: 410}
+	ErrLoginDisconnected = RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_DISCONNECTED", Err: "Disconnected from server during login", StatusCode: 410}
+)
+
 func WrapRespErr(err error, target mautrix.RespError) RespError {
 	return RespError{ErrCode: target.ErrCode, Err: err.Error(), StatusCode: target.StatusCode}
 }
@@ -122,10 +130,25 @@ type LoginProcessUserInput interface {
 	SubmitUserInput(ctx context.Context, input map[string]string) (*LoginStep, error)
 }
 
+type LoginInputFieldType string
+
+const (
+	LoginInputFieldTypeUsername    LoginInputFieldType = "username"
+	LoginInputFieldTypePassword    LoginInputFieldType = "password"
+	LoginInputFieldTypePhoneNumber LoginInputFieldType = "phone_number"
+	LoginInputFieldTypeEmail       LoginInputFieldType = "email"
+	LoginInputFieldType2FACode     LoginInputFieldType = "2fa_code"
+	LoginInputFieldTypeSelect      LoginInputFieldType = "select"
+	LoginInputFieldTypeURL         LoginInputFieldType = "url"
+	LoginInputFieldTypeDomain      LoginInputFieldType = "domain"
+)
+
 type LoginInputDataField struct {
-	ID      string
-	Name    string
-	Pattern string
+	Type           LoginInputFieldType
+	ID             string
+	Name           string
+	AutofillDomain string
+	Pattern        string
 }
 
 type Bridge struct{}

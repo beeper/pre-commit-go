@@ -108,6 +108,12 @@ func TestLP(t *testing.T) {
 	analysistest.RunWithSuggestedFixes(t, analysistest.TestData(), LPAnalyzer, "lp")
 }
 
+func TestLPLogin(t *testing.T) {
+	analysistest.RunWithSuggestedFixes(t, analysistest.TestData(), LPAnalyzer, "lplogin")
+	analysistest.Run(t, analysistest.TestData(), LPAnalyzer, "lpfieldsurl", "lpfieldsassign")
+	analysistest.Run(t, filepath.Join(analysistest.TestData(), "lpoldmod"), LPAnalyzer, "./...")
+}
+
 func TestDM(t *testing.T) {
 	defer func() { MautrixVersion = "" }()
 	MautrixVersion = "local"
