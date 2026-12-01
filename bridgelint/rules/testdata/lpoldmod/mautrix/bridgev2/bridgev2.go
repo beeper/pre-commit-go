@@ -1,6 +1,10 @@
 package bridgev2
 
-import "maunium.net/go/mautrix"
+import (
+	"context"
+
+	"maunium.net/go/mautrix"
+)
 
 type RespError mautrix.RespError
 
@@ -18,4 +22,11 @@ const (
 type LoginInputDataField struct {
 	Type LoginInputFieldType
 	ID   string
+}
+
+type LoginStep struct{}
+
+type LoginProcess interface {
+	Start(ctx context.Context) (*LoginStep, error)
+	Cancel()
 }
