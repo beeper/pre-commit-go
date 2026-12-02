@@ -69,6 +69,7 @@ var (
 	LP009 = rule("LP009", SeverityWarning, "bridge-specific copy of a shared bridgev2 login error")
 	LP010 = rule("LP010", SeverityInfo, "credential login field without AutofillDomain")
 	LP011 = rule("LP011", SeverityWarning, "404 RespError returned from a login step")
+	LP012 = rule("LP012", SeverityInfo, "login RespError without a login error kind")
 
 	DM001 = rule("DM001", SeverityError, "library error from direct media Download")
 	DM002 = rule("DM002", SeverityWarning, "plain error built from an upstream status in direct media Download")
