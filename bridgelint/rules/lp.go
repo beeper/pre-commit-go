@@ -14,7 +14,7 @@ import (
 
 var LPAnalyzer = &analysis.Analyzer{
 	Name: "lp",
-	Doc:  "login and provisioning rules (LP001-LP008): failures must be RespErrors with HTTP statuses that clients won't retry automatically",
+	Doc:  "login and provisioning rules (LP001-LP011): failures must be RespErrors with HTTP statuses that clients won't retry automatically",
 	Run:  runLP,
 
 	Requires:  []*analysis.Analyzer{NetAnalyzer},
@@ -104,6 +104,7 @@ func runLP(pass *analysis.Pass) (any, error) {
 		}
 	}
 
+	runLPLogin(pass, pi)
 	for _, f := range pass.Files {
 		if isTestFile(pass, f) {
 			continue

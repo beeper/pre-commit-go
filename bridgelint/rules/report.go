@@ -66,6 +66,9 @@ var (
 	LP005 = rule("LP005", SeverityWarning, "RespError without a status code")
 	LP007 = rule("LP007", SeverityInfo, "RespError struct literal for a standard Matrix error code")
 	LP008 = rule("LP008", SeverityInfo, "connector re-validates input the login step already describes")
+	LP009 = rule("LP009", SeverityWarning, "bridge-specific copy of a shared bridgev2 login error")
+	LP010 = rule("LP010", SeverityInfo, "credential login field without AutofillDomain")
+	LP011 = rule("LP011", SeverityWarning, "404 RespError returned from a login step")
 
 	DM001 = rule("DM001", SeverityError, "library error from direct media Download")
 	DM002 = rule("DM002", SeverityWarning, "plain error built from an upstream status in direct media Download")
