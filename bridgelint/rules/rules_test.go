@@ -1,8 +1,10 @@
 package rules
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -97,11 +99,34 @@ func TestDisconnectEventsAddToDefaults(t *testing.T) {
 	}
 }
 
+// factWants passes on analysistest's errors about facts, or the rest of them. The module fixtures say
+// both what the rules report and what ErrAnalyzer passes between packages, and each test checks its half.
+type factWants struct {
+	t     *testing.T
+	facts bool
+}
+
+var factErrorRegex = regexp.MustCompile(`: (unexpected fact:|fact "|no fact was reported matching)`)
+
+func (f factWants) Errorf(format string, args ...any) {
+	f.t.Helper()
+	if msg := fmt.Sprintf(format, args...); factErrorRegex.MatchString(msg) == f.facts {
+		f.t.Error(msg)
+	}
+}
+
 // TestCrossPackage runs in module mode, where errors are followed into other packages of the module.
 func TestCrossPackage(t *testing.T) {
 	dir := filepath.Join(analysistest.TestData(), "crossmod")
-	analysistest.Run(t, dir, MSSAnalyzer, "./connector", "./conv", "./db", "./errs", "./lib")
+	analysistest.Run(factWants{t, false}, dir, MSSAnalyzer, "./connector", "./conv", "./db", "./errs", "./lib")
 	analysistest.Run(t, dir, BSAnalyzer, "./state")
+}
+
+func TestErrSummaries(t *testing.T) {
+	defer func() { MautrixVersion = "" }()
+	MautrixVersion = "local"
+	analysistest.Run(factWants{t, true}, filepath.Join(analysistest.TestData(), "crossmod"), ErrAnalyzer, "./connector", "./conv", "./db", "./errs", "./lib")
+	analysistest.Run(factWants{t, true}, filepath.Join(analysistest.TestData(), "dmmod"), ErrAnalyzer, "./...")
 }
 
 func TestLP(t *testing.T) {
@@ -119,7 +144,7 @@ func TestDM(t *testing.T) {
 	defer func() { MautrixVersion = "" }()
 	MautrixVersion = "local"
 	analysistest.Run(t, analysistest.TestData(), DMAnalyzer, "dm")
-	analysistest.Run(t, filepath.Join(analysistest.TestData(), "dmmod"), DMAnalyzer, "./...")
+	analysistest.Run(factWants{t, false}, filepath.Join(analysistest.TestData(), "dmmod"), DMAnalyzer, "./...")
 	MautrixVersion = ""
 	analysistest.Run(t, analysistest.TestData(), DMAnalyzer, "dm")
 	MautrixVersion = "v0.31.0"

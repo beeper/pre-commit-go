@@ -105,7 +105,7 @@ func (c *Client) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixR
 	return nil
 }
 
-func (c *Client) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error { // want HandleMatrixMessageRemove:"^ msg=\"\" callee=. statuses=true"
+func (c *Client) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error { // want HandleMatrixMessageRemove:"\\( msg=\"\" callee=. statuses=true"
 	if _, err := c.store.GetMessage(ctx, "x"); err != nil {
 		return err
 	}

@@ -81,8 +81,31 @@ be promoted to errors. Every other rule matches on types, and no rule matches on
 
 Errors are followed through same-package helpers, so a mapper that returns `WrapErrorInStatus(...)` or a
 `RespError` is recognised automatically. Mappers that sometimes return the error unchanged can be listed
-in `status_mappers`/`login_mappers` in the config. A function with a deferred closure that maps its named
-error result (`if err != nil { err = wrap(err) }`) is treated as mapped.
+in `status_mappers`/`login_mappers` in the config.
+
+### How values are followed
+
+Every rule that depends on the order things happen in works from the function's control flow graph, not
+from where statements sit in the file:
+
+- A variable holds the assignments that can reach the place it's used. An error assigned in one branch
+  of an `if` is still what's returned after it when the other branch doesn't replace it, and a value
+  that's overwritten before the return isn't.
+- A branch says something about a value until the value is assigned again. After
+  `if err != nil { return ... }` the error is nil, under `if errors.Is(err, status)` it contains the
+  status, and in the `else` of `if code == 401` the session wasn't rejected. `&&`, `||` and `!` are taken
+  apart, and an early return counts like an `else`.
+- A naked return returns what its named results hold there.
+- A deferred closure that replaces every error that isn't nil decides what the caller gets, so what it
+  assigns is classified in place of the return statements. One that replaces only some errors adds to
+  them.
+- Same-package helpers are followed up to `helper_depth` calls deep. The login rules also follow a
+  helper's parameters to the arguments it was called with. The error rules don't: a mapper that passes on
+  the errors it doesn't recognise would be reported at every call.
+
+Which branch a statement is written in is still read from the source where that's the question, as for
+a `default` that rejects an unknown login flow (LP001) or a change `GetCapabilities` only makes sometimes
+(GR011).
 
 ### Configuration
 
@@ -94,7 +117,7 @@ error_prefix: slack                      # BS004: codes must look like slack-<re
 code_format_allowlist: ["slack-%s"]      # BS004: fmt.Sprintf formats known to be bounded
 status_mappers: [wrapSendError]          # MSS001: functions whose result is a proper status
 login_mappers: [wrapLoginError]          # LP001: functions whose result is a proper RespError
-classifiers: [slackAPIErrorCode]         # MSS006: typed error-code accessors
+classifiers: [slackAPIErrorCode]         # MSS001: typed error-code accessors
 auth_errors: [slack.ErrInvalidAuth]      # BS010, BS011: the library's rejected-session sentinels
 network_packages:                        # packages whose functions all count as reaching the network (see below)
   - github.com/slack-go/slack
@@ -171,12 +194,11 @@ only logs their errors.
 
 | Rule | Severity | Flags |
 |---|---|---|
-| MSS001 | error | A handler returns a network error unmapped: as is, or wrapped in `fmt.Errorf`, directly or through a same-package helper. |
+| MSS001 | error | A handler returns a network error unmapped: as is, or wrapped in `fmt.Errorf`, directly or through a same-package helper. When the package has a typed error classifier the handler doesn't call, the message names it: a `func(error) string/int` with Code, Kind, Class, Reason or Status as a word of its name, like `slackErrorCode` or `codeOf`, that calls `errors.As`, or one listed in `classifiers`. |
 | MSS002 | error | A permanent rejection stays retriable: `ErrorReason` `Unsupported`/`NoPermission` without `WithStatus(event.MessageStatusFail)`. |
 | MSS003 | warning | Raw error text shown to users: `WithErrorAsMessage()` on a library error or on `fmt.Errorf` that formats another error or status code, or `WithMessage(err.Error())`. |
 | MSS004 | warning | `WithIsCertain(true)` on a timeout: `context.DeadlineExceeded`, `os.ErrDeadlineExceeded` or `net.Error.Timeout()`. A library's own timeout error isn't recognised. |
 | MSS005 | info | A `MessageStatus` literal with a message and certainty but no `ErrorReason` (`WrapErrorInStatus` already defaults it to `GenericError`). |
-| MSS006 | warning | The package has a typed error classifier (a `func(error) string/int` with Code, Kind, Class, Reason or Status as a word of its name, like `slackErrorCode` or `codeOf`, that calls `errors.As`, or one listed in `classifiers`) but a handler returns network errors without using it. Name heuristic. |
 
 ### Bridge states (BS)
 
@@ -187,7 +209,7 @@ only logs their errors.
 | BS001 | info | An explicit `UserActionRelogin` on `BAD_CREDENTIALS`, when the pinned mautrix already defaults to it (after v0.32.0). |
 | BS002 | warning | A restriction code that isn't `BAD_CREDENTIALS` with `RESTART` (the user fixes it in the app or at a URL, then the bridge is restarted) or `OPEN_NATIVE` (the bridge recovers by itself once the user fixes it in the app). Which of the two is right depends on the bridge, so there's no autofix. A restriction code contains one of these whole words (the code is split on anything that isn't a letter or digit): ban(ned), suspend(ed), suspension, restrict(ed), restriction, lock(ed), lockout, checkpoint, consent, challenge, disabled, deactivate(d), or the pairs access-denied, not-offered. It's a warning because it matches words in the code. |
 | BS003 | error | `Message` built from `err.Error()` or `fmt.Sprintf(..., err)`. `Error()` on the bridge's own error types (declared in the package, or in a package of the module that isn't a network library) doesn't count. Warning when the code has a `BridgeStateHumanErrors` entry, since the text is then silently discarded. |
-| BS004 | error | An error state with no `Error` code, a code that doesn't match `<error_prefix>-<reason>`, or a code built with `fmt.Sprintf`. Fields set later in the same function count, and a state whose address is passed to other code isn't reported as missing a code. |
+| BS004 | error | An error state with no `Error` code, a code that doesn't match `<error_prefix>-<reason>`, or a code built with `fmt.Sprintf`. Fields set through the variable while it still holds the literal count, and a state whose address is passed to other code isn't reported as missing a code. |
 | BS005 | warning | A code with no `Message` and no `BridgeStateHumanErrors` entry in the package or the packages it imports. |
 | BS009 | warning | An event-handler type switch for a configured library with no case for its disconnect events. The switch is recognised by its case types being named like events, a name heuristic. |
 | BS010 | warning | `TRANSIENT_DISCONNECT` reached only after a check for a rejected session: a comparison against 401 or 403 (`http.StatusUnauthorized` and friends included, since they're constants), or `errors.Is`/`errors.As` against one of the `auth_errors`. A negated check (`!= 401`, `!errors.Is`) guards its `else` branch. |
@@ -201,22 +223,24 @@ Provisioning methods are `ResolveIdentifier`, `CreateGroup`, `CreateChatWithGhos
 
 Clients retry 429 and 502-504 automatically, and login and provisioning requests must not be retried
 behind the user's back, so `RespError`s never use those statuses. Rate limits are `M_LIMIT_EXCEEDED` with
-400, and upstream failures are 500. A chain that calls `WithCanRetry(true)` (direct media waiting on a
+400, and upstream failures are 500. A `RespError` is read the same way however it's built: a literal, a
+`mautrix.M*` variable, `WrapRespErr` or `WrapRespErrManual`, with the `With...()` calls chained on it, and
+the status that counts is the last one set. A chain that calls `WithCanRetry(true)` (direct media waiting on a
 phone, for example) asks for retries deliberately and isn't reported, and neither is a `RespError` in a
 direct media `Download`, which is safe to retry.
 
 | Rule | Severity | Flags |
 |---|---|---|
 | LP001 | error | A login or provisioning method returns a network error instead of a `bridgev2.RespError`, or `CreateLogin` returns a plain error directly in the `default` of a `switch` on the flow ID or in an `if` on it. Other plain errors aren't reported: nothing distinguishes bad input from an internal invariant. |
-| LP002 | error | A `RespError` with status 429, 502, 503 or 504, including `mautrix.MLimitExceeded` without `WithStatus` (429 by default). Autofix sets 400 when the code is `M_LIMIT_EXCEEDED`. |
+| LP002 | error | A `RespError` with status 429, 502, 503 or 504, including `mautrix.MLimitExceeded` without `WithStatus` (429 by default) once it has a method called on it, is converted or is passed to `WrapRespErr`. Autofix sets 400 when the code is `M_LIMIT_EXCEEDED`. |
 | LP004 | warning | A `RespError` status copied from a network error code (`StatusCode: te.Code`). |
-| LP005 | warning | A `RespError` literal without `StatusCode`, which is sent as 500. A literal passed as an `any` argument, like the body of `exhttp.WriteJSONResponse(w, status, body)`, isn't reported, since the writer sets the status. |
-| LP007 | info | A `RespError` literal for a standard Matrix code; use `mautrix.MLimitExceeded.WithMessage(...)` and friends so the status can't drift from the code. Autofix rewrites it (not `&RespError{...}`), with 400 for `M_LIMIT_EXCEEDED`. |
+| LP005 | warning | A `RespError` literal without `StatusCode`, which is sent as 500. For a standard Matrix code the finding names the `mautrix` variable that has its status and carries LP007's autofix. A literal passed as an `any` argument, like the body of `exhttp.WriteJSONResponse(w, status, body)`, isn't reported, since the writer sets the status. |
+| LP007 | info | A `RespError` literal for a standard Matrix code; use `mautrix.MLimitExceeded.WithMessage(...)` and friends so the status can't drift from the code. Autofix rewrites it (not `&RespError{...}`), with 400 for `M_LIMIT_EXCEEDED`. A literal with no status is LP005. In a login method, a literal that would send 404 isn't pointed at `mautrix.MNotFound`, since a 404 there is LP011. |
 | LP008 | info | A login method re-checks a submitted field against the same regex as the field's `Pattern`. |
 | LP009 | warning | A `RespError` literal or `WrapRespErrManual` code ending in `.LOGIN_CANCELLED`, `.LOGIN_TIMED_OUT` or `.LOGIN_DISCONNECTED` when the pinned bridgev2 exports the shared `ErrLoginCancelled`, `ErrLoginTimedOut` or `ErrLoginDisconnected`. Clients and analytics match the shared codes, so use `bridgev2.ErrLoginX.WithMessage(...)`. Autofix rewrites a value literal. |
 | LP010 | info | A login step's `[]LoginInputDataField` literal has an identifier (username, email or phone number) and a password field, and one of them has no `AutofillDomain`, when the pinned bridgev2 has the field. Without a domain, password managers tie the fields to the client's own domain and offer the user's Beeper credentials. A step with a URL, domain or select field, a package with a URL or domain field anywhere (a server the user picks), and a package that assigns `AutofillDomain` outside a literal aren't reported, and neither is a password field on its own, which is often a PIN, token or backup code. |
-| LP011 | warning | A login method returns a `RespError` sent as 404: a literal, `mautrix.MNotFound`, `WrapRespErr`/`WrapRespErrManual`, `WithStatus(404)` or a wrap of one with `%w`, directly, through a package-level variable, a local variable assigned once, or a same-package helper whose every non-nil return is one. bridgev2 answers a login ID it doesn't know with 404, so clients read a 404 from a login step as the login having expired. Re-issue the step for a fixable mistake, or use another 4xx. Mappers that return 404 for only some upstream errors aren't reported, and neither are provisioning methods, where 404 is right for an unknown user. |
-| LP012 | info | A `RespError` a login method can return has no login error kind, when the pinned mautrix has `LoginErrorKind`: a literal without the field, a standard `mautrix.M*` error, `WrapRespErrManual`, or `WrapRespErr` with a target that has none, with no `WithLoginErrorKind` on the way. Each value is followed back to where it's built and reported there once: through package-level variables, local variables (every value assigned, unless the variable's address is taken or it's assigned from itself other than through RespError methods that keep the kind, like `mapped = mapped.WithMessage(...)`), the first `%w` operand of `fmt.Errorf` (the one clients get), and same-package helpers up to `helper_depth` with their parameters bound to the call's arguments, so each branch of a mapper is checked on its own. A deferred closure that replaces every non-nil error is followed instead of the return statements. bridgev2's own errors aren't reported, since the framework decides their kind, and neither are variables from other packages, package-level variables assigned outside their declaration, packages that set `LoginErrorKind` outside a literal, or errors only provisioning methods return. Plain errors are sent with the internal kind. It's info because some failures fit no kind, like a request that failed for a reason the bridge can't tell, and are right to leave untagged. Raise it per bridge with `severity` once every error is tagged. |
+| LP011 | warning | A login method returns a `RespError` sent as 404: a literal, `mautrix.MNotFound`, `WrapRespErr`/`WrapRespErrManual`, `WithStatus(404)` or a wrap of one with `%w`. The returned value is followed as described above, and reported when everything it can hold is one: every assignment that reaches the return, and every non-nil return of a same-package helper. bridgev2 answers a login ID it doesn't know with 404, so clients read a 404 from a login step as the login having expired. Re-issue the step for a fixable mistake, or use another 4xx. Mappers that return 404 for only some upstream errors aren't reported, and neither are provisioning methods, where 404 is right for an unknown user. |
+| LP012 | info | A `RespError` a login method can return has no login error kind, when the pinned mautrix has `LoginErrorKind`: a literal without the field, a standard `mautrix.M*` error, `WrapRespErrManual`, or `WrapRespErr` with a target that has none, with no `WithLoginErrorKind` on the way. Each value is followed back to where it's built and reported there once: through package-level variables, local variables (the assignments that reach the return, unless the variable's address is taken; `mapped = mapped.WithMessage(...)` keeps the kind `mapped` had), the first `%w` operand of `fmt.Errorf` (the one clients get), and same-package helpers up to `helper_depth` with their parameters bound to the call's arguments, so each branch of a mapper is checked on its own. A deferred closure that replaces every non-nil error is followed instead of the return statements. bridgev2's own errors aren't reported, since the framework decides their kind, and neither are variables from other packages, package-level variables changed outside their declaration (assigned, in whole or in part, or with their address taken), packages that set `LoginErrorKind` outside a literal, or errors only provisioning methods return. Plain errors are sent with the internal kind. It's info because some failures fit no kind, like a request that failed for a reason the bridge can't tell, and are right to leave untagged. Raise it per bridge with `severity` once every error is tagged. |
 | LP013 | warning | A login process's `Start`, `StartWithOverride` or `StartWithParams` reaches the network and then returns a step the bridge could have built without it: a `bridgev2.LoginStep` whose `Type` is a constant other than `LoginStepTypeDisplayAndWait` or `LoginStepTypeWebAuthn`. Clients call `Start` to show a flow's first step, possibly next to other flows the user may pick instead, so the request belongs in `SubmitUserInput`, `SubmitCookies` or `Wait`. The check is per path, through the control flow graph: a QR or pairing code fetched before returning a display-and-wait step is fine, and a form returned on a branch that makes no request isn't reported even if another branch dials, while implementing `Wait` exempts nothing. Steps are followed through literals, package-level and local variables (not ones whose `Type` is set later or whose address is taken) and same-package helpers, which carry their own paths, so a helper that returns a form or makes a request and returns a QR code is judged by which comes after the request. A step from another package, a field or a parameter is unknown and never reported. Network calls are the ones that reach the network as above through calls the function makes itself: callbacks it hands over (a dial or handshake func given to a client constructor), goroutines and deferred calls don't count, and neither does the bridgev2 proxy lookup. A `StartWithOverride` that validates saved credentials before falling back to a form is reported. A start method that only hands off to another reported one isn't reported again. |
 
 ### Direct media (DM)
@@ -274,7 +298,6 @@ In a helper outside it, `WithCanRetry(true)` marks the retry as deliberate for L
 |---|---|---|
 | EP001 | error | Errors matched by exact string: `err.Error() == "..."`, `switch err.Error()` with a constant case, `strings.EqualFold(err.Error(), "...")`. Only comparisons with a non-empty constant string are flagged: comparing two errors' text (log de-duplication) and substring matches aren't, since some servers only give text. |
 | EP002 | warning | In library packages (ones that don't import bridgev2, other than `main`), an `http.Response` status formatted into a plain error, so callers can't tell 429 from 403 from 5xx. Forks like fhttp count when their `Response` has net/http's fields. |
-| EP003 | info | `errors.Join` returned from a Matrix handler or used as a user-facing message. |
 | EP004 | warning | In a function with no results, `if json.Unmarshal(...) != nil { return }`, the same with `err := ...; err != nil`, or a `json.Decoder.Decode`/`proto.Unmarshal` check, where the branch is only a bare `return`. A payload of an unexpected shape then disappears with no log. `continue` isn't flagged, since loops often skip entries of other shapes on purpose. |
 
 ### General reliability (GR)
@@ -283,10 +306,10 @@ In a helper outside it, `WithCanRetry(true)` marks the retry as deliberate for L
 |---|---|---|
 | GR001 | warning | An `*http.Response` whose body is never closed and isn't passed on. |
 | GR002 | warning | `http.Get`/`Post`/`Head`/`PostForm`, or `http.NewRequest` without a context. |
-| GR003 | warning | A request built once with a body and re-sent with `Do` inside a loop; the body is empty on retries. |
+| GR003 | warning | A request built with a body whose `Do` can run again without the request being built again in between; the body is empty on retries. |
 | GR004 | error | `os.Exit`, `log.Fatal*` or zerolog `Fatal()` outside `main`, `init` and `Must*` functions. Panics, including `log.Panic*` and zerolog `Panic()`, aren't flagged: they're alerted on and fixed at the source. |
 | GR007 | warning | A blocking channel send in a Matrix handler: no `select` with a `default` or a receive case like `ctx.Done()`, a timer or a stop channel. |
-| GR008 | warning | A cursor/seq/checkpoint field assigned after a loop that calls `QueueRemoteEvent`, before the events are handled. The field is recognised by name, a name heuristic. |
+| GR008 | warning | A cursor/seq/checkpoint field assigned where control can get to once a loop that calls `QueueRemoteEvent` has finished, before the events are handled. The field is recognised by name, a name heuristic. |
 | GR009 | warning | A package-level map or slice written at runtime in a bridge package, shared by every login. Writes in `init` and in functions run by `sync.Once.Do`, `sync.OnceFunc`, `sync.OnceValue` or `sync.OnceValues` are lazy initialisation and aren't flagged. |
 | GR011 | warning | `GetCapabilities` changes `RoomFeatures` fields under a condition (an `if`, `switch`, `select` or loop) but never the `ID`, so clients cache the wrong features. A change made on every call gives every result the same features, so it isn't flagged. |
 | GR013 | warning | `LogoutRemote` that never disconnects or stops the client, when the pinned mautrix doesn't disconnect after `LogoutRemote` itself (v0.32.0 and earlier). The stopping call is recognised by name, a name heuristic. |

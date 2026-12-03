@@ -15,10 +15,9 @@ import (
 var LPAnalyzer = &analysis.Analyzer{
 	Name: "lp",
 	Doc:  "login and provisioning rules (LP001-LP013): failures must be RespErrors with HTTP statuses that clients won't retry automatically",
-	Run:  runLP,
+	Run:  checks(runLP),
 
-	Requires:  []*analysis.Analyzer{NetAnalyzer},
-	FactTypes: []analysis.Fact{new(lpErrFact)},
+	Requires: []*analysis.Analyzer{NetAnalyzer, ErrAnalyzer},
 }
 
 // autoRetriedStatuses are the HTTP statuses that clients (mautrix-go's retryafter.Should, and the Beeper
@@ -62,30 +61,265 @@ func isRespErrorType(t types.Type) bool {
 	return isNamed(t, pathBridgev2, "RespError") || isNamed(t, pathMautrix, "RespError")
 }
 
+// respErr is a RespError expression: a literal, a mautrix.M* variable, WrapRespErr or WrapRespErrManual,
+// with the conversions and With...() calls around it. Every rule about what a RespError sends reads it
+// from here, so they agree whichever way the value was built.
 type respErr struct {
-	node        ast.Node
-	lit         *ast.CompositeLit
-	fields      map[string]ast.Expr
-	code        string
-	codeKnown   bool
-	msg         string
+	node ast.Expr
+	// root is what the value is built from. It's lit, std or manual when the code builds it here, and any
+	// other expression, like a variable or a call, when it comes from somewhere else.
+	root   ast.Expr
+	lit    *ast.CompositeLit
+	fields map[string]ast.Expr
+	std    *types.Var
+	manual *ast.CallExpr
+	// inner is root with the method calls made directly on it, where another one can be appended.
+	inner ast.Expr
+	// methods holds the arguments of the outermost call of each With method.
+	methods map[string][]ast.Expr
+
+	code      string
+	codeKnown bool
+	// status is the expression that sets the HTTP status, or nil when the value keeps its default: statusVal
+	// for a mautrix variable that has one, and 500 otherwise.
 	status      ast.Expr
 	statusVal   int64
 	statusKnown bool
 }
 
-func runLP(pass *analysis.Pass) (any, error) {
-	if len(pass.Files) == 0 {
-		return nil, nil
+// parseRespErr reads e as a RespError expression. The nodes it's made of are recorded in seen, when given.
+func parseRespErr(info *types.Info, e ast.Expr, seen map[ast.Node]bool) *respErr {
+	c := &respErr{node: e, methods: map[string][]ast.Expr{}}
+	cur := unparen(e)
+	for {
+		if seen != nil {
+			seen[cur] = true
+		}
+		next := ast.Expr(nil)
+		switch x := cur.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				next = x.X
+			}
+		case *ast.CallExpr:
+			sel, isSel := x.Fun.(*ast.SelectorExpr)
+			switch obj := calleeObj(info, x); {
+			case len(x.Args) == 1 && info.Types[x.Fun].IsType():
+				c.inner, next = nil, x.Args[0]
+			case isSel && isRespErrorType(info.TypeOf(sel.X)) && isRespErrorType(info.TypeOf(x)):
+				if _, ok := c.methods[sel.Sel.Name]; !ok {
+					c.methods[sel.Sel.Name] = x.Args
+				}
+				if c.inner == nil {
+					c.inner = x
+				}
+				next = sel.X
+			case isPkgFunc(obj, pathBridgev2, "WrapRespErr") && len(x.Args) == 2:
+				c.inner, next = nil, x.Args[1]
+			case isPkgFunc(obj, pathBridgev2, "WrapRespErrManual") && len(x.Args) == 3:
+				c.manual = x
+			}
+		case *ast.CompositeLit:
+			if isRespErrorType(info.TypeOf(x)) {
+				c.lit, c.fields = x, litFields(x)
+			}
+		case *ast.SelectorExpr:
+			if seen != nil {
+				seen[x.Sel] = true
+			}
+			c.std = mautrixRespVar(info, x)
+		case *ast.Ident:
+			c.std = mautrixRespVar(info, x)
+		}
+		if next == nil {
+			break
+		}
+		cur = unparen(next)
 	}
-	if err := ConfigError(pass); err != nil {
-		return nil, err
+	c.root = cur
+	if c.inner == nil {
+		c.inner = cur
 	}
-	pi := infoFor(pass)
-	cfg := ConfigFor(pass)
-	ef := newErrFlow(pass, pi, cfg, cfg.LoginMappers).withFacts(pass, newLPFact)
+	switch {
+	case c.lit != nil:
+		if code, ok := c.fields["ErrCode"]; ok {
+			c.code, c.codeKnown = constString(info, code)
+			if name, ok := standardVarSelector(info, code); ok && !c.codeKnown {
+				c.code, c.codeKnown = standardCodeOf(name)
+			}
+		}
+		c.status = c.fields["StatusCode"]
+	case c.manual != nil:
+		c.code, c.codeKnown = constString(info, c.manual.Args[1])
+		c.status = c.manual.Args[2]
+	case c.std != nil:
+		c.code, c.codeKnown = standardCodeOf(c.std.Name())
+	}
+	if args := c.methods["WithStatus"]; len(args) == 1 {
+		c.status = args[0]
+	}
+	if c.status != nil {
+		c.statusVal, c.statusKnown = constInt(info, c.status)
+	} else if sc := standardCodes[c.code]; c.std != nil && sc.status != 0 {
+		c.statusVal, c.statusKnown = int64(sc.status), true
+	}
+	return c
+}
+
+// built reports whether the code builds the value here, so everything about it is known.
+func (c *respErr) built() bool {
+	return c.lit != nil || c.std != nil || c.manual != nil
+}
+
+// canRetry reports whether the value asks clients to retry, as direct media waiting on a phone does.
+func (c *respErr) canRetry(info *types.Info) bool {
+	args := c.methods["WithCanRetry"]
+	return len(args) == 1 && isTrue(info, args[0]) || isTrue(info, c.fields["CanRetry"])
+}
+
+func (c *respErr) hasKind() bool {
+	_, method := c.methods["WithLoginErrorKind"]
+	_, field := c.fields["LoginErrorKind"]
+	return method || field
+}
+
+// rewritable reports whether a method call on a RespError variable can take the literal's place. A call
+// can't be addressed or stand in for an elided *RespError, and the variables' methods only set the
+// message and status.
+func (c *respErr) rewritable(pi *pkgInfo, info *types.Info) bool {
+	if u, ok := pi.parents[c.lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return false
+	}
+	if _, isPtr := info.TypeOf(c.lit).(*types.Pointer); isPtr {
+		return false
+	}
+	for name := range c.fields {
+		if name != "ErrCode" && name != "Err" && name != "StatusCode" {
+			return false
+		}
+	}
+	return true
+}
+
+// mautrixRespVar returns the package-level RespError of mautrix that e names, like mautrix.MNotFound.
+func mautrixRespVar(info *types.Info, e ast.Expr) *types.Var {
+	if v := usedObj(info, e); isPkgVar(v) && v.Pkg().Path() == pathMautrix && isRespErrorType(v.Type()) {
+		return v.(*types.Var)
+	}
+	return nil
+}
+
+func standardCodeOf(varName string) (string, bool) {
+	for code, sc := range standardCodes {
+		if sc.name == varName {
+			return code, true
+		}
+	}
+	return "", false
+}
+
+// eachRespErr calls fn for every outermost RespError expression in the package.
+func eachRespErr(pass *analysis.Pass, fn func(file *ast.File, c *respErr)) {
+	info := pass.TypesInfo
+	seen := map[ast.Node]bool{}
+	for _, f := range pass.Files {
+		if isTestFile(pass, f) {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			e, ok := n.(ast.Expr)
+			if !ok || seen[n] {
+				return true
+			}
+			switch e.(type) {
+			case *ast.CallExpr, *ast.CompositeLit, *ast.UnaryExpr:
+				if !isRespErrorType(info.TypeOf(e)) {
+					return true
+				}
+			case *ast.Ident, *ast.SelectorExpr:
+				if mautrixRespVar(info, e) == nil {
+					return true
+				}
+			default:
+				return true
+			}
+			fn(f, parseRespErr(info, e, seen))
+			return true
+		})
+	}
+}
+
+// checkRespErr implements the rules about what one RespError sends: LP002, LP004, LP005, LP007 and LP009.
+func checkRespErr(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr) {
+	info := pass.TypesInfo
+	if c.statusKnown && autoRetriedStatuses[c.statusVal] && !c.canRetry(info) && !inDirectMedia(pi, info, c.node) {
+		switch {
+		case c.status != nil:
+			var opts []reportOpt
+			if c.code == "M_LIMIT_EXCEEDED" && c.statusVal == 429 {
+				// 400 with M_LIMIT_EXCEEDED still tells the client it was rate limited.
+				opts = append(opts, withFix("Use 400", analysis.TextEdit{Pos: c.status.Pos(), End: c.status.End(), NewText: []byte(statusBadRequest(file))}))
+			}
+			report(pass, c.status, LP002, fmt.Sprintf(lp002Fmt, c.statusVal), opts...)
+		case c.node != c.root:
+			// A bare reference, like an errors.Is target, isn't a value being sent.
+			report(pass, c.inner, LP002, fmt.Sprintf("mautrix.%s is sent as HTTP %d by default, which clients retry automatically; add WithStatus(400)", c.std.Name(), c.statusVal),
+				withFix("Use 400", analysis.TextEdit{Pos: c.inner.End(), End: c.inner.End(), NewText: []byte(".WithStatus(" + statusBadRequest(file) + ")")}))
+		}
+	}
+
+	if c.status != nil && !c.statusKnown && isPassthroughStatus(pass, c.status) {
+		report(pass, c.status, LP004, "HTTP status copied from a network error code; map it to a fixed status (400 with M_LIMIT_EXCEEDED for rate limits, 401/403 for auth, 500 for upstream)")
+	}
+
+	if c.codeKnown && (c.lit != nil || c.manual != nil) {
+		if varName, ok := sharedLoginErrorFor(pi, c.code); ok {
+			if c.manual != nil {
+				report(pass, c.manual.Args[1], LP009, lp009Msg(c.code, varName))
+			} else {
+				var opts []reportOpt
+				if fix, ok := lp009Fix(pass, pi, file, c, varName); ok {
+					opts = append(opts, fix)
+				}
+				report(pass, c.lit, LP009, lp009Msg(c.code, varName), opts...)
+			}
+		}
+	}
+
+	if c.lit == nil {
+		return
+	}
+	// The mautrix variable for a standard code carries its status, so one finding covers a literal that
+	// has the code and no status. In a login method a 404 means the login expired (LP011), so the
+	// variables that send one aren't suggested there.
+	sc, standard := standardCodes[c.code]
+	standard = standard && c.codeKnown
+	if standard && sc.status == 404 && (c.status == nil || c.statusKnown && c.statusVal == 404) {
+		if fd := enclosing[*ast.FuncDecl](pi, c.lit); fd != nil && pi.scopes[fd]&ScopeLogin != 0 {
+			standard = false
+		}
+	}
+	var opts []reportOpt
+	if standard {
+		if fix, ok := lp007Fix(pass, pi, file, c, sc.name, sc.status); ok {
+			opts = append(opts, fix)
+		}
+	}
+	noStatus := c.status == nil && !passedAsData(info, pi, c.lit) && pass.Pkg.Path() != pathMautrix
+	switch {
+	case noStatus && standard && sc.status != 0:
+		report(pass, c.lit, LP005, fmt.Sprintf("RespError literal for %s without StatusCode is sent as 500; use mautrix.%s.WithMessage(...) so the status can't drift from the code", c.code, sc.name), opts...)
+	case noStatus:
+		report(pass, c.lit, LP005, "RespError literal without StatusCode is sent as 500; set the status that matches the cause")
+	case standard:
+		report(pass, c.lit, LP007, fmt.Sprintf("RespError literal for %s; use mautrix.%s.WithMessage(...) so the status can't drift from the code", c.code, sc.name), opts...)
+	}
+}
+
+func runLP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	ef := errFlowFor(pass, readLogin)
 	if !pi.isBridge {
-		return nil, nil
+		return
 	}
 	info := pass.TypesInfo
 
@@ -94,7 +328,7 @@ func runLP(pass *analysis.Pass) (any, error) {
 		if idx < 0 {
 			continue
 		}
-		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
+		ef.returnedErrors(fd, idx, func(ret ast.Node, o errOrigin) {
 			if o.kind == errRaw || o.kind == errConstructed && (o.hasCallee() || isFlowRejection(pass, pi, fd, ret)) {
 				report(pass, ret, LP001, fmt.Sprintf("%s returns %s, which reaches clients as a bare 500 M_UNKNOWN; return a bridgev2.RespError with a matching status (or wrap with bridgev2.WrapRespErr)", fd.Name.Name, describeOrigin(pass.Fset, o)))
 			}
@@ -105,56 +339,9 @@ func runLP(pass *analysis.Pass) (any, error) {
 	}
 
 	runLPLogin(pass, pi)
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if isRespErrorType(info.TypeOf(x)) {
-					checkRespErrLit(pass, pi, f, x)
-				}
-			case *ast.CallExpr:
-				checkRespErrCall(pass, pi, f, x)
-			case *ast.SelectorExpr:
-				checkDefaultLimitExceeded(pass, pi, f, x)
-			}
-			return true
-		})
-	}
-	return nil, nil
-}
-
-func parseRespErrLit(info *types.Info, lit *ast.CompositeLit) *respErr {
-	re := &respErr{node: lit, lit: lit, fields: map[string]ast.Expr{}}
-	for _, elt := range lit.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			if key, ok := kv.Key.(*ast.Ident); ok {
-				re.fields[key.Name] = kv.Value
-			}
-		}
-	}
-	if e, ok := re.fields["ErrCode"]; ok {
-		re.code, re.codeKnown = constString(info, e)
-		if !re.codeKnown {
-			if name, ok := standardVarSelector(info, e); ok {
-				for code, sc := range standardCodes {
-					if sc.name == name {
-						re.code, re.codeKnown = code, true
-					}
-				}
-			}
-		}
-	}
-	if e, ok := re.fields["Err"]; ok {
-		re.msg, _ = constString(info, e)
-	}
-	if e, ok := re.fields["StatusCode"]; ok {
-		re.status = e
-		re.statusVal, re.statusKnown = constInt(info, e)
-	}
-	return re
+	eachRespErr(pass, func(file *ast.File, c *respErr) {
+		checkRespErr(pass, pi, file, c)
+	})
 }
 
 // standardVarSelector matches mautrix.MLimitExceeded.ErrCode and returns "MLimitExceeded".
@@ -172,40 +359,6 @@ func standardVarSelector(info *types.Info, e ast.Expr) (string, bool) {
 		return "", false
 	}
 	return obj.Name(), true
-}
-
-func checkRespErrLit(pass *analysis.Pass, pi *pkgInfo, file *ast.File, lit *ast.CompositeLit) {
-	info := pass.TypesInfo
-	re := parseRespErrLit(info, lit)
-	// LP002
-	if re.statusKnown && !isTrue(info, re.fields["CanRetry"]) && !retriesWanted(pi, info, lit) {
-		checkStatusArg(pass, file, re.status, re.statusVal, re.code == "M_LIMIT_EXCEEDED")
-	}
-
-	// LP004
-	if re.status != nil && !re.statusKnown && isPassthroughStatus(pass, re.status) {
-		report(pass, re.status, LP004, "HTTP status copied from a network error code; map it to a fixed status (400 with M_LIMIT_EXCEEDED for rate limits, 401/403 for auth, 500 for upstream)")
-	}
-
-	// LP005
-	if re.status == nil && !parentCallsWithStatus(pi, lit) && !passedAsData(info, pi, lit) && pass.Pkg.Path() != pathMautrix {
-		report(pass, lit, LP005, "RespError literal without StatusCode is sent as 500; set the status that matches the cause")
-	}
-
-	// LP007
-	if sc, ok := standardCodes[re.code]; ok && re.codeKnown {
-		msg := fmt.Sprintf("RespError literal for %s; use mautrix.%s.WithMessage(...) so the status can't drift from the code", re.code, sc.name)
-		var opts []reportOpt
-		if fix, ok := lp007Fix(pass, pi, file, re, sc.name, sc.status); ok {
-			opts = append(opts, fix)
-		}
-		report(pass, lit, LP007, msg, opts...)
-	}
-}
-
-func parentCallsWithStatus(pi *pkgInfo, lit *ast.CompositeLit) bool {
-	sel, ok := pi.parents[lit].(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "WithStatus"
 }
 
 // passedAsData reports whether lit, or &lit, is the argument for an interface{} parameter, like the body
@@ -268,45 +421,40 @@ func importName(file *ast.File, path string) (string, bool) {
 	return "", false
 }
 
-func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, re *respErr, varName string, defaultStatus int) (reportOpt, bool) {
-	// The replacement is a method call, which can't be addressed or stand in for an elided *RespError.
-	if u, ok := pi.parents[re.lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
-		return nil, false
-	}
-	if _, isPtr := pass.TypesInfo.TypeOf(re.lit).(*types.Pointer); isPtr {
-		return nil, false
-	}
-	for name := range re.fields {
-		if name != "ErrCode" && name != "Err" && name != "StatusCode" {
-			return nil, false
-		}
-	}
+func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, varName string, defaultStatus int) (reportOpt, bool) {
+	info := pass.TypesInfo
 	mautrixName, ok := importName(file, pathMautrix)
-	if !ok {
+	if !ok || !c.rewritable(pi, info) {
 		return nil, false
 	}
 	var b strings.Builder
 	b.WriteString(mautrixName + "." + varName)
-	if e, ok := re.fields["Err"]; ok {
+	if e, ok := c.fields["Err"]; ok {
 		b.WriteString(".WithMessage(" + nodeText(pass, e) + ")")
 	}
-	sends429 := re.status == nil && defaultStatus == 429 || re.statusKnown && re.statusVal == 429
+	status := c.fields["StatusCode"]
+	statusVal, statusKnown := int64(defaultStatus), status == nil
+	if status != nil {
+		statusVal, statusKnown = constInt(info, status)
+	}
+	_, chained := c.methods["WithStatus"]
 	switch {
-	case re.code == "M_LIMIT_EXCEEDED" && sends429 && !retriesWanted(pi, pass.TypesInfo, re.lit):
+	case chained:
+	case c.code == "M_LIMIT_EXCEEDED" && statusKnown && statusVal == 429 && !c.canRetry(info) && !inDirectMedia(pi, info, c.lit):
 		// mautrix.MLimitExceeded is 429, which LP002 rejects.
 		b.WriteString(".WithStatus(" + statusBadRequest(file) + ")")
-	case re.status != nil && !(re.statusKnown && re.statusVal == int64(defaultStatus)):
-		b.WriteString(".WithStatus(" + nodeText(pass, re.status) + ")")
+	case status != nil && !(statusKnown && statusVal == int64(defaultStatus)):
+		b.WriteString(".WithStatus(" + nodeText(pass, status) + ")")
 	}
 	text := b.String()
-	if isNamed(pass.TypesInfo.TypeOf(re.lit), pathBridgev2, "RespError") {
+	if isNamed(info.TypeOf(c.lit), pathBridgev2, "RespError") {
 		bridgeName, ok := importName(file, pathBridgev2)
 		if !ok {
 			return nil, false
 		}
 		text = bridgeName + ".RespError(" + text + ")"
 	}
-	return withFix("Use mautrix."+varName, analysis.TextEdit{Pos: re.lit.Pos(), End: re.lit.End(), NewText: []byte(text)}), true
+	return withFix("Use mautrix."+varName, analysis.TextEdit{Pos: c.lit.Pos(), End: c.lit.End(), NewText: []byte(text)}), true
 }
 
 // isPassthroughStatus reports whether e is a network status code being used as the HTTP status, through
@@ -322,101 +470,10 @@ func isPassthroughStatus(pass *analysis.Pass, e ast.Expr) bool {
 	return isNetworkStatusField(netOf(pass), info, e)
 }
 
-// checkRespErrCall handles mautrix.MX.WithStatus(...) chains and WrapRespErrManual (LP002, LP004).
-func checkRespErrCall(pass *analysis.Pass, pi *pkgInfo, file *ast.File, call *ast.CallExpr) {
-	info := pass.TypesInfo
-	if isPkgFunc(calleeObj(info, call), pathBridgev2, "WrapRespErrManual") && len(call.Args) == 3 {
-		code, _ := constString(info, call.Args[1])
-		if v, ok := constInt(info, call.Args[2]); ok {
-			if !retriesWanted(pi, info, call) {
-				checkStatusArg(pass, file, call.Args[2], v, code == "M_LIMIT_EXCEEDED")
-			}
-		} else if isPassthroughStatus(pass, call.Args[2]) {
-			report(pass, call.Args[2], LP004, "HTTP status copied from a network error code; map it to a fixed status")
-		}
-		return
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "WithStatus" || len(call.Args) != 1 || !isRespErrorType(info.TypeOf(sel.X)) {
-		return
-	}
-	v, known := constInt(info, call.Args[0])
-	if !known {
-		if isPassthroughStatus(pass, call.Args[0]) {
-			report(pass, call.Args[0], LP004, "HTTP status copied from a network error code; map it to a fixed status")
-		}
-		return
-	}
-	if retriesWanted(pi, info, call) {
-		return
-	}
-	isLimit := false
-	ast.Inspect(sel.X, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && isMautrixVar(info.Uses[id], "MLimitExceeded") {
-			isLimit = true
-		}
-		return !isLimit
-	})
-	checkStatusArg(pass, file, call.Args[0], v, isLimit)
-}
-
-// checkStatusArg implements LP002 for a constant status. The autofix to 400 is only offered when the code
-// is M_LIMIT_EXCEEDED, which still tells the client it was rate limited.
-func checkStatusArg(pass *analysis.Pass, file *ast.File, arg ast.Expr, v int64, isLimit bool) {
-	if !autoRetriedStatuses[v] {
-		return
-	}
-	var opts []reportOpt
-	if isLimit && v == 429 {
-		opts = append(opts, withFix("Use 400", analysis.TextEdit{Pos: arg.Pos(), End: arg.End(), NewText: []byte(statusBadRequest(file))}))
-	}
-	report(pass, arg, LP002, fmt.Sprintf(lp002Fmt, v), opts...)
-}
-
-func isMautrixVar(obj types.Object, name string) bool {
-	return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == pathMautrix && obj.Name() == name
-}
-
-// checkDefaultLimitExceeded implements LP002 for mautrix.MLimitExceeded used as a RespError without
-// WithStatus, which keeps its default status of 429. Plain references (errors.Is targets) aren't reported.
-func checkDefaultLimitExceeded(pass *analysis.Pass, pi *pkgInfo, file *ast.File, sel *ast.SelectorExpr) {
-	if !isMautrixVar(pass.TypesInfo.Uses[sel.Sel], "MLimitExceeded") {
-		return
-	}
-	var outer ast.Expr = sel
-	methods := 0
-	for {
-		ps, ok := pi.parents[outer].(*ast.SelectorExpr)
-		if !ok || ps.X != outer {
-			break
-		}
-		call, ok := pi.parents[ps].(*ast.CallExpr)
-		if !ok || call.Fun != ps {
-			break
-		}
-		if ps.Sel.Name == "WithStatus" {
-			return
-		}
-		methods++
-		outer = call
-	}
-	converted := false
-	if call, ok := pi.parents[outer].(*ast.CallExpr); ok && len(call.Args) == 1 && call.Args[0] == outer {
-		if tv, ok := pass.TypesInfo.Types[call.Fun]; ok && tv.IsType() {
-			converted = true
-		}
-	}
-	if methods == 0 && !converted || retriesWanted(pi, pass.TypesInfo, outer) {
-		return
-	}
-	report(pass, outer, LP002, "mautrix.MLimitExceeded is sent as HTTP 429 by default, which clients retry automatically; add WithStatus(400)",
-		withFix("Use 400", analysis.TextEdit{Pos: outer.End(), End: outer.End(), NewText: []byte(".WithStatus(" + statusBadRequest(file) + ")")}))
-}
-
 // isFlowRejection reports whether ret is how CreateLogin rejects a flow ID it doesn't know: it's directly
 // in the default clause of a switch on the flow ID, or directly in the body or else branch of an if whose
 // condition uses it. The flow ID comes straight from the client, so that error should be a 4xx.
-func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret *ast.ReturnStmt) bool {
+func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret ast.Node) bool {
 	if fd.Name.Name != "CreateLogin" || pi.scopes[fd]&ScopeLogin == 0 {
 		return false
 	}
@@ -428,25 +485,18 @@ func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret *as
 	if basic, ok := flowID.Type().(*types.Basic); !ok || basic.Kind() != types.String {
 		return false
 	}
-	usesFlowID := func(e ast.Node) bool {
-		found := false
-		ast.Inspect(e, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && pass.TypesInfo.Uses[id] == flowID {
-				found = true
-			}
-			return !found
-		})
-		return found
-	}
-	switch parent := pi.parents[ret].(type) {
-	case *ast.CaseClause:
-		sw, ok := pi.parents[pi.parents[parent]].(*ast.SwitchStmt)
-		return ok && parent.List == nil && sw.Tag != nil && usesFlowID(sw.Tag)
-	case *ast.BlockStmt:
-		ifs, ok := pi.parents[parent].(*ast.IfStmt)
-		return ok && usesFlowID(ifs.Cond)
-	}
-	return false
+	usesFlowID := func(e ast.Node) bool { return usesObj(pass.TypesInfo, e, flowID) }
+	rejects := false
+	pi.branches(ret, func(br branch) bool {
+		switch x := br.stmt.(type) {
+		case *ast.SwitchStmt:
+			rejects = br.direct && br.clause.List == nil && x.Tag != nil && usesFlowID(x.Tag)
+		case *ast.IfStmt:
+			rejects = br.direct && usesFlowID(x.Cond)
+		}
+		return true
+	})
+	return rejects
 }
 
 // checkDuplicateValidation implements LP008.
@@ -456,7 +506,6 @@ func checkDuplicateValidation(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl
 		return
 	}
 	info := pass.TypesInfo
-	ef := newErrFlow(pass, pi, ConfigFor(pass))
 	inspectFunc(fd.Body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -470,7 +519,7 @@ func checkDuplicateValidation(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl
 			pattern, found = constString(info, call.Args[0])
 		case obj != nil && obj.Name() == "MatchString" && isNamed(recvType(obj), "regexp", "Regexp"):
 			if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
-				pattern, found = regexpPattern(info, ef, sel.X)
+				pattern, found = regexpPattern(info, pi, sel.X)
 			}
 		}
 		if found && patterns[pattern] {
@@ -492,7 +541,7 @@ func recvType(obj types.Object) types.Type {
 	return sig.Recv().Type()
 }
 
-func regexpPattern(info *types.Info, ef *errFlow, e ast.Expr) (string, bool) {
+func regexpPattern(info *types.Info, pi *pkgInfo, e ast.Expr) (string, bool) {
 	e = unparen(e)
 	switch x := e.(type) {
 	case *ast.CallExpr:
@@ -500,15 +549,9 @@ func regexpPattern(info *types.Info, ef *errFlow, e ast.Expr) (string, bool) {
 			return stringArg(info, x, 0)
 		}
 	case *ast.Ident, *ast.SelectorExpr:
-		var id *ast.Ident
-		if s, ok := x.(*ast.SelectorExpr); ok {
-			id = s.Sel
-		} else {
-			id = x.(*ast.Ident)
-		}
-		if v, ok := info.Uses[id].(*types.Var); ok && v.Pkg() == ef.pi.pass.Pkg && v.Parent() == v.Pkg().Scope() {
-			if init := ef.pkgVarInit(v); init != nil {
-				return regexpPattern(info, ef, init)
+		if v := usedObj(info, x); isPkgVar(v) && v.Pkg() == pi.pass.Pkg {
+			if init := pi.pkgVar(v).init; init != nil {
+				return regexpPattern(info, pi, init)
 			}
 		}
 	}
@@ -527,18 +570,13 @@ func loginFieldPatterns(pass *analysis.Pass) map[string]bool {
 			if !isNamed(t, pathBridgev2, "LoginInputDataField") && !isNamed(t, pathBridgev2, "LoginCookieField") {
 				return true
 			}
-			for _, elt := range lit.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Pattern" {
-						if s, ok := constString(pass.TypesInfo, kv.Value); ok && s != "" {
+			if kv, ok := litField(lit, "Pattern"); ok {
+				if s, ok := constString(pass.TypesInfo, kv.Value); ok && s != "" {
+					out[s] = true
+				} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
+						if s, ok := regexpPattern(pass.TypesInfo, infoFor(pass), sel.X); ok {
 							out[s] = true
-						} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
-							if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
-								ef := newErrFlow(pass, infoFor(pass), ConfigFor(pass))
-								if s, ok := regexpPattern(pass.TypesInfo, ef, sel.X); ok {
-									out[s] = true
-								}
-							}
 						}
 					}
 				}
@@ -549,55 +587,14 @@ func loginFieldPatterns(pass *analysis.Pass) map[string]bool {
 	return out
 }
 
-// retriesWanted reports whether the RespError expression e is in a direct media Download, or part of a
-// method chain that calls WithCanRetry(true). Media fetches are safe to retry, and WithCanRetry(true)
-// marks a deliberate retry (e.g. direct media waiting on a phone), not a provisioning failure.
-func retriesWanted(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
-	inFunc := false
-	for p := pi.parents[e]; p != nil; p = pi.parents[p] {
-		if fd, ok := p.(*ast.FuncDecl); ok {
-			if pi.scopes[fd]&ScopeDirectMedia != 0 {
-				return true
-			}
-			inFunc = true
-			break
-		}
+// inDirectMedia reports whether the RespError expression e is in a direct media Download, or initialises a
+// package-level variable that only direct media code uses. Media fetches are safe to retry, so the
+// statuses clients retry automatically are the right ones there.
+func inDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
+	if fd := enclosing[*ast.FuncDecl](pi, e); fd != nil {
+		return pi.scopes[fd]&ScopeDirectMedia != 0
 	}
-	if !inFunc && usedOnlyInDirectMedia(pi, info, e) {
-		return true
-	}
-	isCanRetry := func(call *ast.CallExpr, sel *ast.SelectorExpr) bool {
-		return sel.Sel.Name == "WithCanRetry" && len(call.Args) == 1 && isTrue(info, call.Args[0])
-	}
-	var outer ast.Expr = e
-	for {
-		ps, ok := pi.parents[outer].(*ast.SelectorExpr)
-		if !ok || ps.X != outer {
-			break
-		}
-		call, ok := pi.parents[ps].(*ast.CallExpr)
-		if !ok || call.Fun != ps {
-			break
-		}
-		if isCanRetry(call, ps) {
-			return true
-		}
-		outer = call
-	}
-	for cur := e; ; {
-		call, ok := unparen(cur).(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return false
-		}
-		if isCanRetry(call, sel) {
-			return true
-		}
-		cur = sel.X
-	}
+	return usedOnlyInDirectMedia(pi, info, e)
 }
 
 func isTrue(info *types.Info, e ast.Expr) bool {
@@ -611,16 +608,8 @@ func isTrue(info *types.Info, e ast.Expr) bool {
 // usedOnlyInDirectMedia reports whether e initialises a package-level variable that only direct media
 // functions use, like a shared "not ready" error that Download returns.
 func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
-	var spec *ast.ValueSpec
-	for p := pi.parents[e]; p != nil && spec == nil; p = pi.parents[p] {
-		switch x := p.(type) {
-		case *ast.ValueSpec:
-			spec = x
-		case *ast.FuncLit, *ast.FuncDecl:
-			return false
-		}
-	}
-	if spec == nil {
+	spec := enclosing[*ast.ValueSpec](pi, e)
+	if spec == nil || pi.enclosingFunc(e) != nil {
 		return false
 	}
 	objs := map[types.Object]bool{}
@@ -638,19 +627,10 @@ func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
 			continue
 		}
 		used = true
-		fd := enclosingFuncDecl(pi, id)
+		fd := enclosing[*ast.FuncDecl](pi, id)
 		if fd == nil || pi.scopes[fd]&ScopeDirectMedia == 0 {
 			return false
 		}
 	}
 	return used
-}
-
-func enclosingFuncDecl(pi *pkgInfo, n ast.Node) *ast.FuncDecl {
-	for p := pi.parents[n]; p != nil; p = pi.parents[p] {
-		if fd, ok := p.(*ast.FuncDecl); ok {
-			return fd
-		}
-	}
-	return nil
 }

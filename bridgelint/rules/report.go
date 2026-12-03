@@ -49,7 +49,6 @@ var (
 	MSS003 = rule("MSS003", SeverityWarning, "raw error text shown to the user")
 	MSS004 = rule("MSS004", SeverityWarning, "certainty that doesn't match the code path")
 	MSS005 = rule("MSS005", SeverityInfo, "reason missing on a classified failure")
-	MSS006 = rule("MSS006", SeverityWarning, "the bridge has an error classifier but the handler doesn't use it")
 
 	BS001 = rule("BS001", SeverityInfo, "explicit RELOGIN is redundant")
 	BS002 = rule("BS002", SeverityWarning, "restriction or ban sent with the wrong state or action")
@@ -77,7 +76,6 @@ var (
 
 	EP001 = rule("EP001", SeverityError, "matching errors by string")
 	EP002 = rule("EP002", SeverityWarning, "library error without a typed status")
-	EP003 = rule("EP003", SeverityInfo, "errors.Join in a user-facing path")
 	EP004 = rule("EP004", SeverityWarning, "decode error dropped without a trace")
 
 	GR001 = rule("GR001", SeverityWarning, "response body not closed")
@@ -237,15 +235,11 @@ func parseIgnore(text string) *ignoreEntry {
 var BLAnalyzer = &analysis.Analyzer{
 	Name: "bl",
 	Doc:  "suppression hygiene (BL000): every bridgelint:ignore names the rules it suppresses and why",
-	Run:  runBL,
+	Run:  checks(runBL),
 }
 
-func runBL(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
+func runBL(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	checkIgnores(pass)
-	return nil, nil
 }
 
 func checkIgnores(pass *analysis.Pass) {

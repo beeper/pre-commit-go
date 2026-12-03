@@ -10,15 +10,11 @@ import (
 
 var EPAnalyzer = &analysis.Analyzer{
 	Name: "ep",
-	Doc:  "error plumbing rules (EP001-EP004): errors must be matched by type, carry typed statuses and not vanish",
-	Run:  runEP,
+	Doc:  "error plumbing rules (EP001, EP002, EP004): errors must be matched by type, carry typed statuses and not vanish",
+	Run:  checks(runEP),
 }
 
-func runEP(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
+func runEP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	info := pass.TypesInfo
 	isErrText := func(e ast.Expr) bool {
 		call, ok := unparen(e).(*ast.CallExpr)
@@ -28,41 +24,31 @@ func runEP(pass *analysis.Pass) (any, error) {
 		sel, ok := call.Fun.(*ast.SelectorExpr)
 		return ok && sel.Sel.Name == "Error" && isErrorType(info.TypeOf(sel.X))
 	}
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.FuncDecl, *ast.FuncLit:
-				if sig := funcType(info, x); sig != nil && sig.Results().Len() == 0 {
-					checkDroppedDecode(pass, funcBody(x))
-				}
-			case *ast.BinaryExpr:
-				if (x.Op == token.EQL || x.Op == token.NEQ) && (isErrText(x.X) && isTextConst(info, x.Y) || isErrText(x.Y) && isTextConst(info, x.X)) {
-					report(pass, x, EP001, "error matched by comparing err.Error(); use errors.Is/errors.As or a typed code accessor")
-				}
-			case *ast.SwitchStmt:
-				if x.Tag != nil && isErrText(x.Tag) && hasTextCase(info, x) {
-					report(pass, x.Tag, EP001, "switch on err.Error(); use errors.Is/errors.As or a typed code accessor")
-				}
-			case *ast.CallExpr:
-				obj := calleeObj(info, x)
-				if isPkgFunc(obj, "strings", "EqualFold") && len(x.Args) == 2 && (isErrText(x.Args[0]) && isTextConst(info, x.Args[1]) || isErrText(x.Args[1]) && isTextConst(info, x.Args[0])) {
-					report(pass, x, EP001, "error matched with strings.EqualFold(err.Error(), ...); use errors.Is/errors.As or a typed code accessor")
-				}
-				if !pi.isBridge && pass.Pkg.Name() != "main" && isPkgFunc(obj, "fmt", "Errorf") {
-					checkUntypedHTTPError(pass, x)
-				}
-			case *ast.KeyValueExpr:
-				if key, ok := x.Key.(*ast.Ident); ok && key.Name == "Message" && containsErrorsJoin(pass, x.Value) {
-					report(pass, x.Value, EP003, "errors.Join text used as a user-facing message")
-				}
+	inspectFiles(pass, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			if sig := funcType(info, x); sig != nil && sig.Results().Len() == 0 {
+				checkDroppedDecode(pass, funcBody(x))
 			}
-			return true
-		})
-	}
-	return nil, nil
+		case *ast.BinaryExpr:
+			if (x.Op == token.EQL || x.Op == token.NEQ) && (isErrText(x.X) && isTextConst(info, x.Y) || isErrText(x.Y) && isTextConst(info, x.X)) {
+				report(pass, x, EP001, "error matched by comparing err.Error(); use errors.Is/errors.As or a typed code accessor")
+			}
+		case *ast.SwitchStmt:
+			if x.Tag != nil && isErrText(x.Tag) && hasTextCase(info, x) {
+				report(pass, x.Tag, EP001, "switch on err.Error(); use errors.Is/errors.As or a typed code accessor")
+			}
+		case *ast.CallExpr:
+			obj := calleeObj(info, x)
+			if isPkgFunc(obj, "strings", "EqualFold") && len(x.Args) == 2 && (isErrText(x.Args[0]) && isTextConst(info, x.Args[1]) || isErrText(x.Args[1]) && isTextConst(info, x.Args[0])) {
+				report(pass, x, EP001, "error matched with strings.EqualFold(err.Error(), ...); use errors.Is/errors.As or a typed code accessor")
+			}
+			if !pi.isBridge && pass.Pkg.Name() != "main" && isPkgFunc(obj, "fmt", "Errorf") {
+				checkUntypedHTTPError(pass, x)
+			}
+		}
+		return true
+	})
 }
 
 func checkUntypedHTTPError(pass *analysis.Pass, call *ast.CallExpr) {
@@ -82,17 +68,6 @@ func isHTTPResponseStatus(info *types.Info, e ast.Expr) bool {
 	}
 	selection, ok := info.Selections[sel]
 	return ok && selection.Kind() == types.FieldVal && isHTTPStruct(selection.Recv(), "Response")
-}
-
-func containsErrorsJoin(pass *analysis.Pass, e ast.Expr) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pass.TypesInfo, call), "errors", "Join") {
-			found = true
-		}
-		return !found
-	})
-	return found
 }
 
 func isDecodeCall(info *types.Info, e ast.Expr) bool {

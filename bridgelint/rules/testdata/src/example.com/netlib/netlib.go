@@ -187,3 +187,5 @@ func NewWithDialer() *Client {
 	})
 	return c
 }
+
+func (c *Client) Retry(ctx context.Context) int { return 0 }

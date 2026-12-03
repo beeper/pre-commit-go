@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -14,7 +15,7 @@ import (
 var GRAnalyzer = &analysis.Analyzer{
 	Name: "gr",
 	Doc:  "general reliability rules (GR001-GR013) found repeatedly in bridge audits",
-	Run:  runGR,
+	Run:  checks(runGR),
 }
 
 var (
@@ -22,11 +23,7 @@ var (
 	stopNameRegex    = regexp.MustCompile(`(?i)disconnect|stop|close|cancel|shutdown`)
 )
 
-func runGR(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
+func runGR(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	for _, f := range pass.Files {
 		if isTestFile(pass, f) {
 			continue
@@ -53,7 +50,6 @@ func runGR(pass *analysis.Pass) (any, error) {
 			checkLogoutRemote(pass, pi)
 		}
 	}
-	return nil, nil
 }
 
 func isHTTPResponse(t types.Type) bool {
@@ -160,7 +156,7 @@ func checkHTTPWithoutCtx(pass *analysis.Pass, f *ast.File) {
 		switch x := n.(type) {
 		case *ast.CallExpr:
 			obj := calleeObj(info, x)
-			if isPkgFunc(obj, "net/http", "Get", "Post", "Head", "PostForm") {
+			if isPkgFunc(obj, "net/http", httpHelpers...) {
 				if _, isFunc := obj.(*types.Func); isFunc && recvType(obj) == nil {
 					report(pass, x, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
 				}
@@ -216,65 +212,54 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 	if setsGetBody(info, fd) {
 		return
 	}
+	// The request is re-sent when a Do can run again without it being built again in between.
+	ff := infoFor(pass).flow(fd)
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
-		var loopBody *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			loopBody = x.Body
-		case *ast.RangeStmt:
-			loopBody = x.Body
-		default:
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
 			return true
 		}
-		ast.Inspect(loopBody, func(m ast.Node) bool {
-			call, ok := m.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			obj := calleeObj(info, call)
-			if obj == nil || obj.Name() != "Do" || len(call.Args) != 1 {
-				return true
-			}
-			id, ok := unparen(call.Args[0]).(*ast.Ident)
-			if !ok {
-				return true
-			}
-			v := info.ObjectOf(id)
-			def, ok := bodyReqs[v]
-			if !ok || containsNode(loopBody, def) {
-				return true
-			}
-			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		if obj := calleeObj(info, call); obj == nil || obj.Name() != "Do" {
 			return true
+		}
+		id := identOf(call.Args[0])
+		if id == nil || bodyReqs[info.ObjectOf(id)] == nil {
+			return true
+		}
+		at, ok := ff.pointOf(call)
+		if !ok {
+			return true
+		}
+		req, send := map[types.Object]bool{info.ObjectOf(id): true}, at.block.Nodes[at.index]
+		again := ff.after(at, func(n ast.Node) flowStep {
+			switch {
+			case ff.assigns(n, req):
+				return flowStop
+			case n == send:
+				return flowFound
+			}
+			return flowNext
 		})
-		return false
+		if again {
+			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		}
+		return true
 	})
 }
 
 // setsGetBody reports whether fd sets Request.GetBody, which lets the body be replayed on a retry.
 func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
-	found := false
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+	return anyNode(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if sel, ok := info.Selections[x]; ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request") {
-				found = true
-			}
+			sel, ok := info.Selections[x]
+			return ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request")
 		case *ast.CompositeLit:
-			if !isHTTPStruct(info.TypeOf(x), "Request") {
-				return true
-			}
-			for _, elt := range x.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "GetBody" {
-						found = true
-					}
-				}
-			}
+			_, ok := litField(x, "GetBody")
+			return ok && isHTTPStruct(info.TypeOf(x), "Request")
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
 // checkExits implements GR004.
@@ -310,35 +295,39 @@ func checkExits(pass *analysis.Pass, pi *pkgInfo, f *ast.File) {
 
 // checkCursorBeforeHandled implements GR008.
 func checkCursorBeforeHandled(pass *analysis.Pass, fd *ast.FuncDecl) {
-	var queueLoopEnd token.Pos
+	var loops []ast.Stmt
 	inspectFunc(fd.Body, func(n ast.Node) bool {
-		var body *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			body = x.Body
-		case *ast.RangeStmt:
-			body = x.Body
-		default:
-			return true
-		}
-		found := false
-		ast.Inspect(body, func(m ast.Node) bool {
-			if call, ok := m.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent") {
-				found = true
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			queues := anyNode(n, func(m ast.Node) bool {
+				call, ok := m.(*ast.CallExpr)
+				return ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent")
+			})
+			if queues {
+				loops = append(loops, n.(ast.Stmt))
 			}
-			return !found
-		})
-		if found && n.End() > queueLoopEnd {
-			queueLoopEnd = n.End()
 		}
 		return true
 	})
-	if queueLoopEnd == token.NoPos {
+	if len(loops) == 0 {
 		return
+	}
+	ff := infoFor(pass).flow(fd)
+	// afterLoop reports whether as can run once one of the loops has finished queueing.
+	afterLoop := func(as ast.Node) bool {
+		return slices.ContainsFunc(loops, func(loop ast.Stmt) bool {
+			exit, ok := ff.loopExit(loop)
+			return ok && !containsNode(loop, as) && ff.after(exit, func(n ast.Node) flowStep {
+				if n == as {
+					return flowFound
+				}
+				return flowNext
+			})
+		})
 	}
 	inspectFunc(fd.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Pos() < queueLoopEnd {
+		if !ok || !afterLoop(as) {
 			return true
 		}
 		for _, lhs := range as.Lhs {
@@ -505,36 +494,17 @@ func checkLogoutRemote(pass *analysis.Pass, pi *pkgInfo) {
 		if scope&ScopeLifecycle == 0 || fd.Name.Name != "LogoutRemote" {
 			continue
 		}
-		if !callsMatching(pass, pi, fd.Body, stopNameRegex, 1) {
+		stops := func(call *ast.CallExpr) bool {
+			switch fun := unparen(call.Fun).(type) {
+			case *ast.Ident:
+				return stopNameRegex.MatchString(fun.Name)
+			case *ast.SelectorExpr:
+				return stopNameRegex.MatchString(fun.Sel.Name)
+			}
+			return false
+		}
+		if !pi.calls(fd.Body, 1, stops) {
 			report(pass, fd.Name, GR013, "LogoutRemote doesn't disconnect the client, so its loops keep running after logout")
 		}
 	}
-}
-
-func callsMatching(pass *analysis.Pass, pi *pkgInfo, body ast.Node, re *regexp.Regexp, depth int) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || found {
-			return !found
-		}
-		var name string
-		switch fun := unparen(call.Fun).(type) {
-		case *ast.Ident:
-			name = fun.Name
-		case *ast.SelectorExpr:
-			name = fun.Sel.Name
-		}
-		if re.MatchString(name) {
-			found = true
-			return false
-		}
-		if depth > 0 {
-			if fd := pi.declOf(call); fd != nil && callsMatching(pass, pi, fd.Body, re, depth-1) {
-				found = true
-			}
-		}
-		return !found
-	})
-	return found
 }
