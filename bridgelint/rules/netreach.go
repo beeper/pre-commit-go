@@ -40,6 +40,10 @@ type ifaceRef struct {
 type netFuncFact struct {
 	Network bool
 	Ifaces  []ifaceRef
+	// Direct is set when the function reaches the network through calls it makes itself, not only through
+	// callbacks it passes to other functions. Building a client that's handed a dial or handshake func
+	// reaches the network only by that route.
+	Direct bool
 	// Hidden is set when the function makes calls that can't be followed: context-taking calls through
 	// func values other than its own parameters or interfaces nothing visible implements, or reads and
 	// writes on a buffered connection kept in a struct field. Protocol libraries reach their connection that way (a websocket writing
@@ -51,6 +55,9 @@ func (*netFuncFact) AFact() {}
 
 func (f *netFuncFact) String() string {
 	if f.Network {
+		if f.Direct {
+			return "network,direct"
+		}
 		return "network"
 	}
 	var parts []string
@@ -71,9 +78,11 @@ func (*netPkgFact) AFact()         {}
 func (*netPkgFact) String() string { return "network" }
 
 type netReach struct {
-	pass    *analysis.Pass
-	cfg     *Config
-	local   map[*types.Func]bool
+	pass  *analysis.Pass
+	cfg   *Config
+	local map[*types.Func]bool
+	// direct holds the local functions that reach the network through their own calls (netFuncFact.Direct).
+	direct  map[*types.Func]bool
 	pkgs    map[string]*types.Package
 	impls   []*types.Func // methods of concrete types, here or in dependencies, that reach the network
 	ifaces  map[ifaceRef]bool
@@ -92,6 +101,7 @@ func runNet(pass *analysis.Pass) (any, error) {
 		pass:   pass,
 		cfg:    ConfigFor(pass),
 		local:  map[*types.Func]bool{},
+		direct: map[*types.Func]bool{},
 		pkgs:   map[string]*types.Package{},
 		ifaces: map[ifaceRef]bool{},
 		hidden: map[*types.Func]bool{},
@@ -121,40 +131,59 @@ func runNet(pass *analysis.Pass) (any, error) {
 
 	pi := infoFor(pass)
 	type node struct {
-		obj     *types.Func
-		callees []*types.Func
-		refs    map[ifaceRef]bool
+		obj        *types.Func
+		callees    []*types.Func
+		refs       map[ifaceRef]bool
+		directRefs map[ifaceRef]bool
 	}
 	nodes := map[*types.Func]*node{}
 	callers := map[*types.Func][]*types.Func{}
+	directCallers := map[*types.Func][]*types.Func{}
 	for obj, fd := range pi.decls {
-		n := &node{obj: obj, refs: map[ifaceRef]bool{}}
+		n := &node{obj: obj, refs: map[ifaceRef]bool{}, directRefs: map[ifaceRef]bool{}}
 		nodes[obj] = n
-		visit := func(f *types.Func, call *ast.CallExpr) {
+		// direct is false for callbacks: functions passed by name and calls inside function literals passed
+		// as arguments.
+		visit := func(f *types.Func, call *ast.CallExpr, direct bool) {
 			f = f.Origin()
 			if pi.decls[f] != nil {
 				n.callees = append(n.callees, f)
 				callers[f] = append(callers[f], obj)
+				if direct {
+					directCallers[f] = append(directCallers[f], obj)
+				}
 				return
 			}
 			if isNetworkPrimitive(f) {
 				r.local[obj] = true
+				if direct {
+					r.direct[obj] = true
+				}
 				return
 			}
 			if ref, ok := r.ifaceRefOf(f); ok {
 				ref.Ctx = passesContext(pass.TypesInfo, call)
 				n.refs[ref] = true
+				if direct {
+					n.directRefs[ref] = true
+				}
 				return
 			}
-			network, refs, hidden := r.imported(f)
+			network, directNet, refs, hidden := r.importedDirect(f)
 			if network {
 				r.local[obj] = true
+			}
+			if directNet && direct {
+				r.direct[obj] = true
 			}
 			if hidden {
 				r.hidden[obj] = true
 			}
 			for _, ref := range refs {
 				n.refs[ref] = true
+				if direct {
+					n.directRefs[ref] = true
+				}
 			}
 		}
 		// A function's own func parameters are followed where they're passed in, so calling one isn't a
@@ -167,8 +196,11 @@ func runNet(pass *analysis.Pass) (any, error) {
 		// Function literals count as part of the function only when they're called right away or passed
 		// to a call as a callback; one that's stored or returned runs later, if at all.
 		calledLits := map[*ast.FuncLit]bool{}
+		callbackLits := map[*ast.FuncLit]bool{}
 		received := receivedChans(pass.TypesInfo, fd.Body)
-		ast.Inspect(fd.Body, func(an ast.Node) bool {
+		var stack []ast.Node
+		callbackDepth := 0
+		inspect := func(an ast.Node) bool {
 			switch an := an.(type) {
 			case *ast.GoStmt:
 				// Errors from goroutines a function starts can't be returned by it, unless the goroutine
@@ -192,8 +224,9 @@ func runNet(pass *analysis.Pass) (any, error) {
 			for _, arg := range call.Args {
 				if lit := asFuncLit(arg); lit != nil {
 					calledLits[lit] = true
+					callbackLits[lit] = true
 				} else if f := funcRef(pass.TypesInfo, arg); f != nil {
-					visit(f, call)
+					visit(f, call, false)
 				} else if isFuncValue(pass.TypesInfo, arg) && !params[usedObj(pass.TypesInfo, arg)] && passesContext(pass.TypesInfo, call) {
 					r.hidden[obj] = true
 				}
@@ -209,7 +242,24 @@ func runNet(pass *analysis.Pass) (any, error) {
 			if isBufferedConnIO(f, call) {
 				r.hidden[obj] = true
 			}
-			visit(f, call)
+			visit(f, call, callbackDepth == 0)
+			return true
+		}
+		ast.Inspect(fd.Body, func(an ast.Node) bool {
+			if an == nil {
+				if lit, ok := stack[len(stack)-1].(*ast.FuncLit); ok && callbackLits[lit] {
+					callbackDepth--
+				}
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			if !inspect(an) {
+				return false
+			}
+			stack = append(stack, an)
+			if lit, ok := an.(*ast.FuncLit); ok && callbackLits[lit] {
+				callbackDepth++
+			}
 			return true
 		})
 	}
@@ -249,6 +299,39 @@ func runNet(pass *analysis.Pass) (any, error) {
 			}
 		}
 		if !changed {
+			break
+		}
+	}
+
+	// Direct reach follows only direct calls. Interface calls resolve as they do for any reach.
+	work = work[:0]
+	for obj := range r.direct {
+		work = append(work, obj)
+	}
+	for {
+		for len(work) > 0 {
+			obj := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, caller := range directCallers[obj] {
+				if !r.direct[caller] {
+					r.direct[caller] = true
+					work = append(work, caller)
+				}
+			}
+		}
+		for obj, n := range nodes {
+			if r.direct[obj] || !r.local[obj] {
+				continue
+			}
+			for ref := range n.directRefs {
+				if r.resolve(ref) {
+					r.direct[obj] = true
+					work = append(work, obj)
+					break
+				}
+			}
+		}
+		if len(work) == 0 {
 			break
 		}
 	}
@@ -303,7 +386,7 @@ func runNet(pass *analysis.Pass) (any, error) {
 
 	for obj := range nodes {
 		if r.local[obj] {
-			pass.ExportObjectFact(obj, &netFuncFact{Network: true})
+			pass.ExportObjectFact(obj, &netFuncFact{Network: true, Direct: r.direct[obj]})
 		} else if refs := unresolved[obj]; len(refs) > 0 || r.hidden[obj] {
 			pass.ExportObjectFact(obj, &netFuncFact{Hidden: r.hidden[obj], Ifaces: sortedRefs(refs)})
 		}
@@ -381,6 +464,34 @@ func (r *netReach) reaches(f *types.Func) bool {
 	}
 	network, refs, _ := r.imported(f)
 	if network {
+		return true
+	}
+	for _, ref := range refs {
+		if r.resolve(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// reachesDirect reports whether calling f reaches the network through calls f makes itself, not only
+// through callbacks it hands to other functions.
+func (r *netReach) reachesDirect(f *types.Func) bool {
+	if r == nil || f == nil || f.Pkg() == nil {
+		return false
+	}
+	f = f.Origin()
+	if isNetworkPrimitive(f) {
+		return true
+	}
+	if ref, ok := r.ifaceRefOf(f); ok {
+		return r.resolve(ref)
+	}
+	if f.Pkg() == r.pass.Pkg {
+		return r.direct[f]
+	}
+	_, direct, refs, _ := r.importedDirect(f)
+	if direct {
 		return true
 	}
 	for _, ref := range refs {
@@ -541,21 +652,26 @@ func (r *netReach) pkgReaches(pkg *types.Package) bool {
 
 // imported looks up a function from another package.
 func (r *netReach) imported(f *types.Func) (network bool, refs []ifaceRef, hidden bool) {
+	network, _, refs, hidden = r.importedDirect(f)
+	return network, refs, hidden
+}
+
+func (r *netReach) importedDirect(f *types.Func) (network, direct bool, refs []ifaceRef, hidden bool) {
 	if f.Pkg() == nil {
-		return false, nil, false
+		return false, false, nil, false
 	}
 	path := f.Pkg().Path()
 	if isNetworkPrimitive(f) || r.configured(path) {
-		return true, nil, false
+		return true, true, nil, false
 	}
 	if notFollowed(path) {
-		return false, nil, false
+		return false, false, nil, false
 	}
 	var fact netFuncFact
 	if !r.pass.ImportObjectFact(f, &fact) {
-		return false, nil, false
+		return false, false, nil, false
 	}
-	return fact.Network, fact.Ifaces, fact.Hidden
+	return fact.Network, fact.Direct, fact.Ifaces, fact.Hidden
 }
 
 func (r *netReach) configured(path string) bool {

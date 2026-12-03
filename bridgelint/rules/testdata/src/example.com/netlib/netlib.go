@@ -172,3 +172,18 @@ func ClassifyCode(err error) string { return "" }
 type MessageEvent struct{}
 type ReadyEvent struct{}
 type DisconnectEvent struct{}
+
+// Dialer is stored and only called once the client connects.
+type Dialer func(ctx context.Context) (net.Conn, error)
+
+func (c *Client) SetDialer(d Dialer) {}
+
+// NewWithDialer builds a client without making a request; the dial func is a callback.
+func NewWithDialer() *Client {
+	c := &Client{}
+	c.SetDialer(func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", "example.com:443")
+	})
+	return c
+}

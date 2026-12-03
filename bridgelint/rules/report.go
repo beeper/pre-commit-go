@@ -70,6 +70,7 @@ var (
 	LP010 = rule("LP010", SeverityInfo, "credential login field without AutofillDomain")
 	LP011 = rule("LP011", SeverityWarning, "404 RespError returned from a login step")
 	LP012 = rule("LP012", SeverityInfo, "login RespError without a login error kind")
+	LP013 = rule("LP013", SeverityWarning, "login Start reaches the network before returning a step it could build locally")
 
 	DM001 = rule("DM001", SeverityError, "library error from direct media Download")
 	DM002 = rule("DM002", SeverityWarning, "plain error built from an upstream status in direct media Download")
