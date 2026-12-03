@@ -83,7 +83,31 @@ type MatrixEdit struct{}
 type MatrixReaction struct{}
 type MatrixMessageRemove struct{}
 type ResolveIdentifierResponse struct{}
-type LoginStep struct{}
+type LoginStepType string
+
+const (
+	LoginStepTypeUserInput      LoginStepType = "user_input"
+	LoginStepTypeCookies        LoginStepType = "cookies"
+	LoginStepTypeDisplayAndWait LoginStepType = "display_and_wait"
+	LoginStepTypeWebAuthn       LoginStepType = "webauthn"
+	LoginStepTypeComplete       LoginStepType = "complete"
+)
+
+type LoginDisplayAndWaitParams struct {
+	Type string
+	Data string
+}
+
+type LoginUserInputParams struct {
+	Fields []LoginInputDataField
+}
+
+type LoginStep struct {
+	Type                 LoginStepType
+	StepID               string
+	DisplayAndWaitParams *LoginDisplayAndWaitParams
+	UserInputParams      *LoginUserInputParams
+}
 type LoginFlow struct{}
 
 type NetworkAPI interface {
@@ -123,6 +147,25 @@ type DirectMediableNetwork interface {
 type LoginProcess interface {
 	Start(ctx context.Context) (*LoginStep, error)
 	Cancel()
+}
+
+type LoginProcessWithOverride interface {
+	LoginProcess
+	StartWithOverride(ctx context.Context, override *UserLogin) (*LoginStep, error)
+}
+
+type LoginStartParams struct {
+	Override *UserLogin
+}
+
+type LoginProcessWithParams interface {
+	LoginProcess
+	StartWithParams(ctx context.Context, params LoginStartParams) (*LoginStep, error)
+}
+
+type LoginProcessDisplayAndWait interface {
+	LoginProcess
+	Wait(ctx context.Context) (*LoginStep, error)
 }
 
 type LoginProcessUserInput interface {

@@ -43,6 +43,9 @@ func runLPLogin(pass *analysis.Pass, pi *pkgInfo) {
 			return true
 		})
 	}
+	if sf := newStartFlow(pass, pi); sf != nil {
+		sf.check()
+	}
 	kf := newKindFlow(pass, pi)
 	for _, fd := range pi.declsInOrder() {
 		if pi.scopes[fd]&ScopeLogin != 0 {

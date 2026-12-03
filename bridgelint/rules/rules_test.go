@@ -110,7 +110,7 @@ func TestLP(t *testing.T) {
 
 func TestLPLogin(t *testing.T) {
 	analysistest.RunWithSuggestedFixes(t, analysistest.TestData(), LPAnalyzer, "lplogin")
-	analysistest.Run(t, analysistest.TestData(), LPAnalyzer, "lpfieldsurl", "lpfieldsassign")
+	analysistest.Run(t, analysistest.TestData(), LPAnalyzer, "lpfieldsurl", "lpfieldsassign", "lpstart")
 	analysistest.Run(t, filepath.Join(analysistest.TestData(), "lpoldmod"), LPAnalyzer, "./...")
 	analysistest.Run(t, filepath.Join(analysistest.TestData(), "lpkindmod"), LPAnalyzer, "./...")
 }
