@@ -10,7 +10,7 @@ import (
 
 var EPAnalyzer = &analysis.Analyzer{
 	Name: "ep",
-	Doc:  "error plumbing rules (EP001-EP004): errors must be matched by type, carry typed statuses and not vanish",
+	Doc:  "error plumbing rules (EP001, EP002, EP004): errors must be matched by type, carry typed statuses and not vanish",
 	Run:  runEP,
 }
 
@@ -54,10 +54,6 @@ func runEP(pass *analysis.Pass) (any, error) {
 				if !pi.isBridge && pass.Pkg.Name() != "main" && isPkgFunc(obj, "fmt", "Errorf") {
 					checkUntypedHTTPError(pass, x)
 				}
-			case *ast.KeyValueExpr:
-				if key, ok := x.Key.(*ast.Ident); ok && key.Name == "Message" && containsErrorsJoin(pass, x.Value) {
-					report(pass, x.Value, EP003, "errors.Join text used as a user-facing message")
-				}
 			}
 			return true
 		})
@@ -82,17 +78,6 @@ func isHTTPResponseStatus(info *types.Info, e ast.Expr) bool {
 	}
 	selection, ok := info.Selections[sel]
 	return ok && selection.Kind() == types.FieldVal && isHTTPStruct(selection.Recv(), "Response")
-}
-
-func containsErrorsJoin(pass *analysis.Pass, e ast.Expr) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pass.TypesInfo, call), "errors", "Join") {
-			found = true
-		}
-		return !found
-	})
-	return found
 }
 
 func isDecodeCall(info *types.Info, e ast.Expr) bool {

@@ -719,6 +719,9 @@ func netOf(pass *analysis.Pass) *netReach {
 // from a network library. Those are protocol-level numbers: formatting one into an error message puts it
 // in front of users, and copying one into a RespError sends it as the HTTP status.
 func isNetworkStatusField(net *netReach, info *types.Info, e ast.Expr) bool {
+	if isHTTPResponseStatus(info, e) {
+		return true
+	}
 	sel, ok := unparen(e).(*ast.SelectorExpr)
 	if !ok {
 		return false
@@ -731,9 +734,6 @@ func isNetworkStatusField(net *netReach, info *types.Info, e ast.Expr) bool {
 	selection, ok := info.Selections[sel]
 	if !ok || selection.Kind() != types.FieldVal {
 		return false
-	}
-	if isHTTPStruct(selection.Recv(), "Response") {
-		return true
 	}
 	t := selection.Recv()
 	if ptr, ok := t.(*types.Pointer); ok {

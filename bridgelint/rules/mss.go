@@ -13,7 +13,7 @@ import (
 
 var MSSAnalyzer = &analysis.Analyzer{
 	Name: "mss",
-	Doc:  "message status rules (MSS001-MSS006): Matrix handlers must return truthful, human message statuses",
+	Doc:  "message status rules (MSS001-MSS005): Matrix handlers must return truthful, human message statuses",
 	Run:  runMSS,
 
 	Requires:  []*analysis.Analyzer{NetAnalyzer},
@@ -61,8 +61,10 @@ func runMSS(pass *analysis.Pass) (any, error) {
 			checkBlockingSends(pass, fd)
 			continue
 		}
-		usesClassifier := callsAny(pass, pi, fd.Body, classifiers, 2)
-		var firstRaw ast.Node
+		hint := ""
+		if len(classifiers) > 0 && !callsAny(pass, pi, fd.Body, classifiers, 2) {
+			hint = fmt.Sprintf(" (this package has %s to tell its errors apart)", strings.Join(classifierNames(classifiers), ", "))
+		}
 		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
 			switch o.kind {
 			case errConstructed:
@@ -71,22 +73,11 @@ func runMSS(pass *analysis.Pass) (any, error) {
 					// invariant; a generic failure status is fine for those.
 					return
 				}
-				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map the network error to a bridgev2.MessageStatus", fd.Name.Name, describeOrigin(pass.Fset, o)))
-				if firstRaw == nil {
-					firstRaw = ret
-				}
+				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map the network error to a bridgev2.MessageStatus%s", fd.Name.Name, describeOrigin(pass.Fset, o), hint))
 			case errRaw:
-				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map it to a bridgev2.MessageStatus", fd.Name.Name, describeOrigin(pass.Fset, o)))
-				if firstRaw == nil {
-					firstRaw = ret
-				}
-			case errJoin:
-				report(pass, ret, EP003, fmt.Sprintf("%s returns errors.Join; users see a multi-line raw error", fd.Name.Name))
+				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map it to a bridgev2.MessageStatus%s", fd.Name.Name, describeOrigin(pass.Fset, o), hint))
 			}
 		})
-		if firstRaw != nil && len(classifiers) > 0 && !usesClassifier {
-			report(pass, firstRaw, MSS006, fmt.Sprintf("this package has %s but %s returns library errors without using it", strings.Join(classifierNames(classifiers), ", "), fd.Name.Name))
-		}
 		checkBlockingSends(pass, fd)
 	}
 

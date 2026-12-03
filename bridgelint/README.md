@@ -94,7 +94,7 @@ error_prefix: slack                      # BS004: codes must look like slack-<re
 code_format_allowlist: ["slack-%s"]      # BS004: fmt.Sprintf formats known to be bounded
 status_mappers: [wrapSendError]          # MSS001: functions whose result is a proper status
 login_mappers: [wrapLoginError]          # LP001: functions whose result is a proper RespError
-classifiers: [slackAPIErrorCode]         # MSS006: typed error-code accessors
+classifiers: [slackAPIErrorCode]         # MSS001: typed error-code accessors
 auth_errors: [slack.ErrInvalidAuth]      # BS010, BS011: the library's rejected-session sentinels
 network_packages:                        # packages whose functions all count as reaching the network (see below)
   - github.com/slack-go/slack
@@ -171,12 +171,11 @@ only logs their errors.
 
 | Rule | Severity | Flags |
 |---|---|---|
-| MSS001 | error | A handler returns a network error unmapped: as is, or wrapped in `fmt.Errorf`, directly or through a same-package helper. |
+| MSS001 | error | A handler returns a network error unmapped: as is, or wrapped in `fmt.Errorf`, directly or through a same-package helper. When the package has a typed error classifier the handler doesn't call, the message names it: a `func(error) string/int` with Code, Kind, Class, Reason or Status as a word of its name, like `slackErrorCode` or `codeOf`, that calls `errors.As`, or one listed in `classifiers`. |
 | MSS002 | error | A permanent rejection stays retriable: `ErrorReason` `Unsupported`/`NoPermission` without `WithStatus(event.MessageStatusFail)`. |
 | MSS003 | warning | Raw error text shown to users: `WithErrorAsMessage()` on a library error or on `fmt.Errorf` that formats another error or status code, or `WithMessage(err.Error())`. |
 | MSS004 | warning | `WithIsCertain(true)` on a timeout: `context.DeadlineExceeded`, `os.ErrDeadlineExceeded` or `net.Error.Timeout()`. A library's own timeout error isn't recognised. |
 | MSS005 | info | A `MessageStatus` literal with a message and certainty but no `ErrorReason` (`WrapErrorInStatus` already defaults it to `GenericError`). |
-| MSS006 | warning | The package has a typed error classifier (a `func(error) string/int` with Code, Kind, Class, Reason or Status as a word of its name, like `slackErrorCode` or `codeOf`, that calls `errors.As`, or one listed in `classifiers`) but a handler returns network errors without using it. Name heuristic. |
 
 ### Bridge states (BS)
 
@@ -274,7 +273,6 @@ In a helper outside it, `WithCanRetry(true)` marks the retry as deliberate for L
 |---|---|---|
 | EP001 | error | Errors matched by exact string: `err.Error() == "..."`, `switch err.Error()` with a constant case, `strings.EqualFold(err.Error(), "...")`. Only comparisons with a non-empty constant string are flagged: comparing two errors' text (log de-duplication) and substring matches aren't, since some servers only give text. |
 | EP002 | warning | In library packages (ones that don't import bridgev2, other than `main`), an `http.Response` status formatted into a plain error, so callers can't tell 429 from 403 from 5xx. Forks like fhttp count when their `Response` has net/http's fields. |
-| EP003 | info | `errors.Join` returned from a Matrix handler or used as a user-facing message. |
 | EP004 | warning | In a function with no results, `if json.Unmarshal(...) != nil { return }`, the same with `err := ...; err != nil`, or a `json.Decoder.Decode`/`proto.Unmarshal` check, where the branch is only a bare `return`. A payload of an unexpected shape then disappears with no log. `continue` isn't flagged, since loops often skip entries of other shapes on purpose. |
 
 ### General reliability (GR)

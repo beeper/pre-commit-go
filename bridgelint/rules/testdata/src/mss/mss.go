@@ -40,7 +40,7 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	}
 	_, err := c.client.Send(ctx, msg.Content)
 	if err != nil {
-		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send` `MSS006: this package has codeOf`
+		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send; map it to a bridgev2.MessageStatus \(this package has codeOf to tell its errors apart\)`
 	}
 	c.events <- "sent" // want `GR007: HandleMatrixMessage does a channel send`
 	return &bridgev2.MatrixMessageResponse{}, nil
@@ -134,7 +134,7 @@ func (c *Client) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixR
 	case errors.Is(err, context.Canceled):
 		return err
 	case err != nil:
-		return err // want `MSS001: HandleMatrixReaction returns raw error from netlib.Send` `MSS006: this package has codeOf`
+		return err // want `MSS001: HandleMatrixReaction returns raw error from netlib.Send; map it to a bridgev2.MessageStatus \(this package has codeOf to tell its errors apart\)`
 	}
 	_, err = c.client.Send(ctx, "react")
 	if errors.Is(err, context.Canceled) {
