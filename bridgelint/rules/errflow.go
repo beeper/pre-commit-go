@@ -89,8 +89,8 @@ type errFlow struct {
 	mappers  []string
 	visiting map[*ast.FuncDecl]bool
 
+	reading    errReading
 	factPass   *analysis.Pass
-	newFact    func() errFact
 	modulePath string
 	net        *netReach
 	deferCache map[ast.Node]bool
@@ -102,13 +102,8 @@ type errFlow struct {
 	bridgeRespErrMapped bool
 }
 
-func newErrFlow(pass *analysis.Pass, pi *pkgInfo, cfg *Config, mappers ...[]string) *errFlow {
-	ef := &errFlow{pi: pi, info: pi.pass.TypesInfo, cfg: cfg, visiting: map[*ast.FuncDecl]bool{}, deferCache: map[ast.Node]bool{}}
-	ef.net = netOf(pass)
-	for _, list := range mappers {
-		ef.mappers = append(ef.mappers, list...)
-	}
-	return ef
+func newErrFlow(pass *analysis.Pass, pi *pkgInfo, cfg *Config, mappers []string) *errFlow {
+	return &errFlow{pi: pi, info: pi.pass.TypesInfo, cfg: cfg, mappers: mappers, net: netOf(pass), visiting: map[*ast.FuncDecl]bool{}, deferCache: map[ast.Node]bool{}}
 }
 
 // forDirectMedia makes ef classify errors the way the media proxy sees them. Errors from an HTTP client

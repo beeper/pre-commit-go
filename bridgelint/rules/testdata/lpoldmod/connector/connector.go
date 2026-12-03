@@ -21,7 +21,7 @@ type PasswordLogin struct{}
 
 var _ bridgev2.LoginProcess = (*PasswordLogin)(nil)
 
-func (p *PasswordLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) { // want Start:".*"
+func (p *PasswordLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return nil, bridgev2.RespError{ErrCode: "FI.MAU.EX.NO_ACCOUNT", Err: "No account", StatusCode: http.StatusBadRequest}
 }
 

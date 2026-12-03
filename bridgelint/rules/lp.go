@@ -17,8 +17,7 @@ var LPAnalyzer = &analysis.Analyzer{
 	Doc:  "login and provisioning rules (LP001-LP013): failures must be RespErrors with HTTP statuses that clients won't retry automatically",
 	Run:  runLP,
 
-	Requires:  []*analysis.Analyzer{NetAnalyzer},
-	FactTypes: []analysis.Fact{new(lpErrFact)},
+	Requires: []*analysis.Analyzer{NetAnalyzer, ErrAnalyzer},
 }
 
 // autoRetriedStatuses are the HTTP statuses that clients (mautrix-go's retryafter.Should, and the Beeper
@@ -330,8 +329,7 @@ func runLP(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 	pi := infoFor(pass)
-	cfg := ConfigFor(pass)
-	ef := newErrFlow(pass, pi, cfg, cfg.LoginMappers).withFacts(pass, newLPFact)
+	ef := errFlowFor(pass, readLogin)
 	if !pi.isBridge {
 		return nil, nil
 	}

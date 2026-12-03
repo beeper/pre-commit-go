@@ -15,8 +15,7 @@ var DMAnalyzer = &analysis.Analyzer{
 	Doc:  "direct media rules (DM001-DM002): Download must map upstream failures to RespErrors, since the media proxy sends any other error as 404",
 	Run:  runDM,
 
-	Requires:  []*analysis.Analyzer{NetAnalyzer},
-	FactTypes: []analysis.Fact{new(dmErrFact)},
+	Requires: []*analysis.Analyzer{ErrAnalyzer},
 }
 
 func runDM(pass *analysis.Pass) (any, error) {
@@ -27,7 +26,7 @@ func runDM(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 	pi := infoFor(pass)
-	ef := newErrFlow(pass, pi, ConfigFor(pass)).forDirectMedia().withFacts(pass, newDMFact)
+	ef := errFlowFor(pass, readMedia)
 	if !pi.isBridge {
 		return nil, nil
 	}
