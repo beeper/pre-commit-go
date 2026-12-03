@@ -55,6 +55,9 @@ type pkgInfo struct {
 	decls    map[*types.Func]*ast.FuncDecl
 	scopes   map[*ast.FuncDecl]Scope
 	parents  map[ast.Node]ast.Node
+
+	pkgVarsOnce sync.Once
+	pkgVars     map[types.Object]pkgVar
 }
 
 var pkgInfos sync.Map // *types.Package -> *pkgInfo

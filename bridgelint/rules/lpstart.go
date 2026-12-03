@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 
 	"golang.org/x/tools/go/analysis"
@@ -95,8 +96,6 @@ type startFlow struct {
 	local      map[string]bool
 	summaries  map[*types.Func]*stepSummary
 	inProgress map[*types.Func]bool
-	// pkgVarInit holds the initial value of package-level variables that are never assigned elsewhere.
-	pkgVarInit map[types.Object]ast.Expr
 }
 
 func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
@@ -113,7 +112,6 @@ func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
 		local:      map[string]bool{},
 		summaries:  map[*types.Func]*stepSummary{},
 		inProgress: map[*types.Func]bool{},
-		pkgVarInit: map[types.Object]ast.Expr{},
 	}
 	for _, name := range remoteStepTypes {
 		if c, ok := pi.bridgev2.Scope().Lookup(name).(*types.Const); ok {
@@ -134,7 +132,6 @@ func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
 			sf.local[s] = true
 		}
 	}
-	sf.collectPkgVars()
 	return sf
 }
 
@@ -143,79 +140,6 @@ func constStringValue(c *types.Const) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(c.Val()), true
-}
-
-func (sf *startFlow) collectPkgVars() {
-	assigned := map[types.Object]bool{}
-	for _, f := range sf.pass.Files {
-		for _, d := range f.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				vs := spec.(*ast.ValueSpec)
-				if len(vs.Values) != len(vs.Names) {
-					continue
-				}
-				for i, name := range vs.Names {
-					if obj := sf.info.Defs[name]; obj != nil {
-						sf.pkgVarInit[obj] = vs.Values[i]
-					}
-				}
-			}
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.AssignStmt:
-				for _, lhs := range x.Lhs {
-					if obj := rootObj(sf.info, lhs); obj != nil {
-						assigned[obj] = true
-					}
-				}
-			case *ast.UnaryExpr:
-				if x.Op == token.AND {
-					if obj := rootObj(sf.info, x.X); obj != nil {
-						assigned[obj] = true
-					}
-				}
-			case *ast.IncDecStmt:
-				if obj := rootObj(sf.info, x.X); obj != nil {
-					assigned[obj] = true
-				}
-			}
-			return true
-		})
-	}
-	for obj := range assigned {
-		delete(sf.pkgVarInit, obj)
-	}
-}
-
-// rootObj returns the variable at the root of an assignable expression: v in v, v.Type or v[i].
-func rootObj(info *types.Info, e ast.Expr) types.Object {
-	for {
-		switch x := unparen(e).(type) {
-		case *ast.Ident:
-			return info.Uses[x]
-		case *ast.SelectorExpr:
-			if _, isPkg := info.Uses[identOf(x.X)].(*types.PkgName); isPkg {
-				return info.Uses[x.Sel]
-			}
-			e = x.X
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		default:
-			return nil
-		}
-	}
-}
-
-func identOf(e ast.Expr) *ast.Ident {
-	id, _ := unparen(e).(*ast.Ident)
-	return id
 }
 
 func (sf *startFlow) check() {
@@ -458,24 +382,14 @@ func (sf *startFlow) exprStep(fd *ast.FuncDecl, e ast.Expr, visiting map[types.O
 
 // litStep classifies a LoginStep literal by its Type.
 func (sf *startFlow) litStep(lit *ast.CompositeLit) stepValue {
-	for _, elt := range lit.Elts {
-		kv, ok := elt.(*ast.KeyValueExpr)
-		if !ok {
-			continue
-		}
-		if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "Type" {
-			continue
-		}
+	if kv, ok := litField(lit, "Type"); ok {
 		typ, ok := constString(sf.info, kv.Value)
 		switch {
-		case !ok:
-			return stepValue{cls: stepUnknown}
-		case sf.remote[typ]:
+		case ok && sf.remote[typ]:
 			return stepValue{cls: stepRemote}
-		case sf.local[typ]:
+		case ok && sf.local[typ]:
 			return stepValue{cls: stepLocal, origin: lit, typ: typ}
 		}
-		return stepValue{cls: stepUnknown}
 	}
 	return stepValue{cls: stepUnknown}
 }
@@ -546,14 +460,10 @@ func (sf *startFlow) varStep(fd *ast.FuncDecl, obj *types.Var, visiting map[type
 	visiting[obj] = true
 	defer delete(visiting, obj)
 	if obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope() {
-		if obj.Pkg() != sf.pass.Pkg {
-			return stepValue{cls: stepUnknown}
+		if pv := sf.pi.pkgVar(obj); pv.init != nil && !pv.changed {
+			return sf.exprStep(nil, pv.init, visiting)
 		}
-		init, ok := sf.pkgVarInit[obj]
-		if !ok {
-			return stepValue{cls: stepUnknown}
-		}
-		return sf.exprStep(nil, init, visiting)
+		return stepValue{cls: stepUnknown}
 	}
 	if fd == nil || obj.Pos() < fd.Pos() || obj.Pos() >= fd.End() {
 		return stepValue{cls: stepUnknown}
@@ -564,77 +474,33 @@ func (sf *startFlow) varStep(fd *ast.FuncDecl, obj *types.Var, visiting map[type
 			return stepValue{cls: stepUnknown}
 		}
 	}
+	use := scanVar(sf.info, fd.Body, obj)
+	unknown := use.addressed || use.ranged
 	var v stepValue
-	unknown := false
-	var assign func(lhs []ast.Expr, rhs []ast.Expr)
-	assign = func(lhs []ast.Expr, rhs []ast.Expr) {
-		for i, l := range lhs {
-			id := identOf(l)
-			if id == nil || sf.info.Uses[id] != obj && sf.info.Defs[id] != obj {
-				if sf.setsType(l, obj) {
-					unknown = true
-				}
-				continue
-			}
-			switch {
-			case len(rhs) == len(lhs):
-				v.add(sf.exprStep(fd, rhs[i], visiting))
-			case len(rhs) == 1:
-				call, ok := unparen(rhs[0]).(*ast.CallExpr)
-				if !ok {
-					unknown = true
-					continue
-				}
-				v.add(sf.callStep(fd, call, i))
-			default:
-				unknown = true
-			}
+	for _, a := range use.assigns {
+		switch value, call := a.value(); {
+		case a.inLit, !a.plain:
+			unknown = true
+		case value != nil:
+			v.add(sf.exprStep(fd, value, visiting))
+		case call != nil:
+			v.add(sf.callStep(fd, call, a.idx))
+		case len(a.rhs) > 0:
+			unknown = true
 		}
 	}
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.FuncLit:
-			ast.Inspect(x.Body, func(n ast.Node) bool {
-				if as, ok := n.(*ast.AssignStmt); ok {
-					for _, l := range as.Lhs {
-						if id := identOf(l); id != nil && sf.info.Uses[id] == obj || sf.setsType(l, obj) {
-							unknown = true
-						}
-					}
-				}
-				return true
-			})
-			return false
 		case *ast.AssignStmt:
-			if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
-				assign(x.Lhs, x.Rhs)
-			} else {
-				for _, l := range x.Lhs {
-					if id := identOf(l); id != nil && sf.info.Uses[id] == obj {
-						unknown = true
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			lhs := make([]ast.Expr, len(x.Names))
-			for i, name := range x.Names {
-				lhs[i] = name
-			}
-			if len(x.Values) > 0 {
-				assign(lhs, x.Values)
+			if slices.ContainsFunc(x.Lhs, func(l ast.Expr) bool { return sf.setsType(l, obj) }) {
+				unknown = true
 			}
 		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				if id := identOf(x.X); id != nil && sf.info.Uses[id] == obj || sf.setsType(x.X, obj) {
-					unknown = true
-				}
-			}
-		case *ast.RangeStmt:
-			if rootObj(sf.info, x.Key) == obj || x.Value != nil && rootObj(sf.info, x.Value) == obj {
+			if x.Op == token.AND && sf.setsType(x.X, obj) {
 				unknown = true
 			}
 		}
-		return true
+		return !unknown
 	})
 	if unknown {
 		return stepValue{cls: stepUnknown, producers: v.producers}

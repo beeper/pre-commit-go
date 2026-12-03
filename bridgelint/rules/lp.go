@@ -184,6 +184,24 @@ func (c *respErr) hasKind() bool {
 	return method || field
 }
 
+// rewritable reports whether a method call on a RespError variable can take the literal's place. A call
+// can't be addressed or stand in for an elided *RespError, and the variables' methods only set the
+// message and status.
+func (c *respErr) rewritable(pi *pkgInfo, info *types.Info) bool {
+	if u, ok := pi.parents[c.lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return false
+	}
+	if _, isPtr := info.TypeOf(c.lit).(*types.Pointer); isPtr {
+		return false
+	}
+	for name := range c.fields {
+		if name != "ErrCode" && name != "Err" && name != "StatusCode" {
+			return false
+		}
+	}
+	return true
+}
+
 // mautrixRespVar returns the package-level RespError of mautrix that e names, like mautrix.MNotFound.
 func mautrixRespVar(info *types.Info, e ast.Expr) *types.Var {
 	id, _ := e.(*ast.Ident)
@@ -420,20 +438,8 @@ func importName(file *ast.File, path string) (string, bool) {
 
 func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, varName string, defaultStatus int) (reportOpt, bool) {
 	info := pass.TypesInfo
-	// The replacement is a method call, which can't be addressed or stand in for an elided *RespError.
-	if u, ok := pi.parents[c.lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
-		return nil, false
-	}
-	if _, isPtr := info.TypeOf(c.lit).(*types.Pointer); isPtr {
-		return nil, false
-	}
-	for name := range c.fields {
-		if name != "ErrCode" && name != "Err" && name != "StatusCode" {
-			return nil, false
-		}
-	}
 	mautrixName, ok := importName(file, pathMautrix)
-	if !ok {
+	if !ok || !c.rewritable(pi, info) {
 		return nil, false
 	}
 	var b strings.Builder
@@ -522,7 +528,6 @@ func checkDuplicateValidation(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl
 		return
 	}
 	info := pass.TypesInfo
-	ef := newErrFlow(pass, pi, ConfigFor(pass))
 	inspectFunc(fd.Body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -536,7 +541,7 @@ func checkDuplicateValidation(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl
 			pattern, found = constString(info, call.Args[0])
 		case obj != nil && obj.Name() == "MatchString" && isNamed(recvType(obj), "regexp", "Regexp"):
 			if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
-				pattern, found = regexpPattern(info, ef, sel.X)
+				pattern, found = regexpPattern(info, pi, sel.X)
 			}
 		}
 		if found && patterns[pattern] {
@@ -558,7 +563,7 @@ func recvType(obj types.Object) types.Type {
 	return sig.Recv().Type()
 }
 
-func regexpPattern(info *types.Info, ef *errFlow, e ast.Expr) (string, bool) {
+func regexpPattern(info *types.Info, pi *pkgInfo, e ast.Expr) (string, bool) {
 	e = unparen(e)
 	switch x := e.(type) {
 	case *ast.CallExpr:
@@ -572,9 +577,9 @@ func regexpPattern(info *types.Info, ef *errFlow, e ast.Expr) (string, bool) {
 		} else {
 			id = x.(*ast.Ident)
 		}
-		if v, ok := info.Uses[id].(*types.Var); ok && v.Pkg() == ef.pi.pass.Pkg && v.Parent() == v.Pkg().Scope() {
-			if init := ef.pkgVarInit(v); init != nil {
-				return regexpPattern(info, ef, init)
+		if v, ok := info.Uses[id].(*types.Var); ok && v.Pkg() == pi.pass.Pkg && v.Parent() == v.Pkg().Scope() {
+			if init := pi.pkgVar(v).init; init != nil {
+				return regexpPattern(info, pi, init)
 			}
 		}
 	}
@@ -593,18 +598,13 @@ func loginFieldPatterns(pass *analysis.Pass) map[string]bool {
 			if !isNamed(t, pathBridgev2, "LoginInputDataField") && !isNamed(t, pathBridgev2, "LoginCookieField") {
 				return true
 			}
-			for _, elt := range lit.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Pattern" {
-						if s, ok := constString(pass.TypesInfo, kv.Value); ok && s != "" {
+			if kv, ok := litField(lit, "Pattern"); ok {
+				if s, ok := constString(pass.TypesInfo, kv.Value); ok && s != "" {
+					out[s] = true
+				} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
+						if s, ok := regexpPattern(pass.TypesInfo, infoFor(pass), sel.X); ok {
 							out[s] = true
-						} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
-							if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
-								ef := newErrFlow(pass, infoFor(pass), ConfigFor(pass))
-								if s, ok := regexpPattern(pass.TypesInfo, ef, sel.X); ok {
-									out[s] = true
-								}
-							}
 						}
 					}
 				}

@@ -137,17 +137,10 @@ func collectStateLits(pass *analysis.Pass, pi *pkgInfo) []*stateLit {
 			if _, isPtr := info.TypeOf(lit).(*types.Pointer); isPtr {
 				return true
 			}
-			sl := &stateLit{lit: lit, fn: pi.enclosingFunc(lit), fields: map[string]ast.Expr{}, qual: "status"}
+			sl := &stateLit{lit: lit, fn: pi.enclosingFunc(lit), fields: litFields(lit), qual: "status"}
 			if sel, ok := lit.Type.(*ast.SelectorExpr); ok {
 				if id, ok := sel.X.(*ast.Ident); ok {
 					sl.qual = id.Name
-				}
-			}
-			for _, elt := range lit.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok {
-						sl.fields[key.Name] = kv.Value
-					}
 				}
 			}
 			sl.eventSetAt = lit

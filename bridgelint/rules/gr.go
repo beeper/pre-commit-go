@@ -160,7 +160,7 @@ func checkHTTPWithoutCtx(pass *analysis.Pass, f *ast.File) {
 		switch x := n.(type) {
 		case *ast.CallExpr:
 			obj := calleeObj(info, x)
-			if isPkgFunc(obj, "net/http", "Get", "Post", "Head", "PostForm") {
+			if isPkgFunc(obj, "net/http", httpHelpers...) {
 				if _, isFunc := obj.(*types.Func); isFunc && recvType(obj) == nil {
 					report(pass, x, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
 				}
@@ -264,12 +264,8 @@ func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
 			if !isHTTPStruct(info.TypeOf(x), "Request") {
 				return true
 			}
-			for _, elt := range x.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "GetBody" {
-						found = true
-					}
-				}
+			if _, ok := litField(x, "GetBody"); ok {
+				found = true
 			}
 		}
 		return !found

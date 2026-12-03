@@ -489,7 +489,7 @@ func gifMimeEntry(pass *analysis.Pass, e ast.Expr) ast.Node {
 	if mimes == nil {
 		if id, ok := unparen(mt.Value).(*ast.Ident); ok {
 			if v, ok := info.Uses[id].(*types.Var); ok && v.Parent() == pass.Pkg.Scope() {
-				mimes = pkgVarLiteral(pass, v)
+				mimes = compositeOf(infoFor(pass).pkgVar(v).init)
 			}
 		}
 	}
@@ -506,26 +506,6 @@ func gifMimeEntry(pass *analysis.Pass, e ast.Expr) ast.Node {
 			return exact && n > 0
 		}) {
 			return kv
-		}
-	}
-	return nil
-}
-
-func pkgVarLiteral(pass *analysis.Pass, v *types.Var) *ast.CompositeLit {
-	for _, f := range pass.Files {
-		for _, d := range f.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				vs := spec.(*ast.ValueSpec)
-				for i, name := range vs.Names {
-					if pass.TypesInfo.Defs[name] == v && i < len(vs.Values) {
-						return compositeOf(vs.Values[i])
-					}
-				}
-			}
 		}
 	}
 	return nil

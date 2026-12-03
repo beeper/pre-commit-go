@@ -204,47 +204,22 @@ func (ef *errFlow) rewrittenByDefer(fn ast.Node, sig *types.Signature, idx int) 
 	}
 	result := sig.Results().At(idx)
 	found := false
-	defer func() { ef.deferCache[fn] = found }()
-	refersToResult := func(e ast.Node) bool {
-		refers := false
-		ast.Inspect(e, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && ef.info.Uses[id] == result {
-				refers = true
-			}
-			return !refers
-		})
-		return refers
-	}
-	inspectFunc(funcBody(fn), func(n ast.Node) bool {
-		def, ok := n.(*ast.DeferStmt)
-		if !ok || found {
-			return !found
+	deferredAssigns(ef.info, funcBody(fn), result, func(value ast.Expr, path []ast.Node) {
+		if _, isCall := unparen(value).(*ast.CallExpr); !isCall || !usesObj(ef.info, value, result) {
+			return
 		}
-		lit, ok := def.Call.Fun.(*ast.FuncLit)
-		if !ok {
-			return true
+		// Every if statement around the assignment checks result != nil.
+		for _, n := range path {
+			if ifs, ok := n.(*ast.IfStmt); ok {
+				be, ok := ifs.Cond.(*ast.BinaryExpr)
+				if !ok || be.Op != token.NEQ || identOf(be.X) == nil || ef.info.Uses[identOf(be.X)] != result || !isNilIdent(ef.info, be.Y) {
+					return
+				}
+			}
 		}
-		ast.Inspect(lit.Body, func(n ast.Node) bool {
-			as, ok := n.(*ast.AssignStmt)
-			if !ok || found || len(as.Lhs) != len(as.Rhs) {
-				return !found
-			}
-			for i, l := range as.Lhs {
-				id, ok := unparen(l).(*ast.Ident)
-				if !ok || ef.info.Uses[id] != result {
-					continue
-				}
-				if _, isCall := unparen(as.Rhs[i]).(*ast.CallExpr); !isCall || !refersToResult(as.Rhs[i]) {
-					continue
-				}
-				if ef.onlyUnderNilCheck(as, lit, result) {
-					found = true
-				}
-			}
-			return !found
-		})
-		return !found
+		found = true
 	})
+	ef.deferCache[fn] = found
 	return found
 }
 
@@ -328,68 +303,22 @@ func (ef *errFlow) deferMapsSentinel(fn ast.Node, sig *types.Signature, idx int,
 	}
 	result := sig.Results().At(idx)
 	isSentinel := func(e ast.Expr) bool {
-		var id *ast.Ident
-		switch x := unparen(e).(type) {
-		case *ast.Ident:
-			id = x
-		case *ast.SelectorExpr:
-			id = x.Sel
-		default:
-			return false
+		id := identOf(e)
+		if sel, ok := unparen(e).(*ast.SelectorExpr); ok {
+			id = sel.Sel
 		}
-		return ef.info.Uses[id] == v
+		return id != nil && ef.info.Uses[id] == v
 	}
 	found := false
-	inspectFunc(funcBody(fn), func(n ast.Node) bool {
-		def, ok := n.(*ast.DeferStmt)
-		if !ok || found {
-			return !found
+	deferredAssigns(ef.info, funcBody(fn), result, func(value ast.Expr, path []ast.Node) {
+		if len(path) < 3 || value == nil || !ef.isStatusExpr(value) {
+			return
 		}
-		lit, ok := def.Call.Fun.(*ast.FuncLit)
-		if !ok {
-			return true
+		if ifs, ok := path[len(path)-3].(*ast.IfStmt); ok && ifs.Body == path[len(path)-2] && ef.condIsStatus(ifs.Cond, result, isSentinel) {
+			found = true
 		}
-		ast.Inspect(lit.Body, func(n ast.Node) bool {
-			ifs, ok := n.(*ast.IfStmt)
-			if !ok || found || !ef.condIsStatus(ifs.Cond, result, isSentinel) {
-				return !found
-			}
-			for _, st := range ifs.Body.List {
-				as, ok := st.(*ast.AssignStmt)
-				if !ok || len(as.Lhs) != len(as.Rhs) {
-					continue
-				}
-				for i, l := range as.Lhs {
-					if id, ok := unparen(l).(*ast.Ident); ok && ef.info.Uses[id] == result && ef.isStatusExpr(as.Rhs[i]) {
-						found = true
-					}
-				}
-			}
-			return !found
-		})
-		return !found
 	})
 	return found
-}
-
-// onlyUnderNilCheck reports whether every if statement between n and lit checks result != nil.
-func (ef *errFlow) onlyUnderNilCheck(n ast.Node, lit *ast.FuncLit, result *types.Var) bool {
-	for p := ef.pi.parents[n]; p != nil && p != lit; p = ef.pi.parents[p] {
-		ifs, ok := p.(*ast.IfStmt)
-		if !ok {
-			continue
-		}
-		be, ok := ifs.Cond.(*ast.BinaryExpr)
-		if !ok || be.Op != token.NEQ {
-			return false
-		}
-		x, ok := unparen(be.X).(*ast.Ident)
-		y, ok2 := unparen(be.Y).(*ast.Ident)
-		if !ok || !ok2 || ef.info.Uses[x] != result || y.Name != "nil" {
-			return false
-		}
-	}
-	return true
 }
 
 func (ef *errFlow) classify(fn ast.Node, e ast.Expr, at token.Pos, depth int) errOrigin {
@@ -438,7 +367,7 @@ func (ef *errFlow) classify(fn ast.Node, e ast.Expr, at token.Pos, depth int) er
 
 func (ef *errFlow) classifyPkgVar(v *types.Var, node ast.Node, depth int) errOrigin {
 	if v.Pkg() == ef.pi.pass.Pkg {
-		init := ef.pkgVarInit(v)
+		init := ef.pi.pkgVar(v).init
 		if init == nil {
 			return errOrigin{}
 		}
@@ -456,80 +385,27 @@ func (ef *errFlow) classifyPkgVar(v *types.Var, node ast.Node, depth int) errOri
 	return errOrigin{kind: errGood}
 }
 
-func (ef *errFlow) pkgVarInit(v *types.Var) ast.Expr {
-	for _, f := range ef.pi.pass.Files {
-		for _, d := range f.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				vs := spec.(*ast.ValueSpec)
-				for i, name := range vs.Names {
-					if ef.info.Defs[name] == v && i < len(vs.Values) {
-						return vs.Values[i]
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-type assignment struct {
-	pos    token.Pos
-	rhs    []ast.Expr
-	idx    int
-	lhsLen int
-}
-
 // lastAssignment finds the last assignment to v before at, by position.
-func (ef *errFlow) lastAssignment(fn ast.Node, v *types.Var, at token.Pos) (assignment, bool) {
-	body := funcBody(fn)
-	if body == nil {
-		return assignment{}, false
-	}
-	best := assignment{idx: -1}
-	consider := func(lhs []ast.Expr, rhs []ast.Expr, pos token.Pos) {
-		for i, l := range lhs {
-			id, ok := unparen(l).(*ast.Ident)
-			if !ok {
-				continue
-			}
-			if ef.info.Defs[id] != v && ef.info.Uses[id] != v {
-				continue
-			}
-			if pos < at && pos > best.pos {
-				best = assignment{pos: pos, rhs: rhs, idx: i, lhsLen: len(lhs)}
-			}
+func (ef *errFlow) lastAssignment(fn ast.Node, v *types.Var, at token.Pos) (varAssign, bool) {
+	var best varAssign
+	found := false
+	for _, a := range scanVar(ef.info, funcBody(fn), v).assigns {
+		if a.pos < at && a.pos > best.pos {
+			best, found = a, true
 		}
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch s := n.(type) {
-		case *ast.AssignStmt:
-			consider(s.Lhs, s.Rhs, s.Pos())
-		case *ast.ValueSpec:
-			lhs := make([]ast.Expr, len(s.Names))
-			for i, name := range s.Names {
-				lhs[i] = name
-			}
-			consider(lhs, s.Values, s.Pos())
-		}
-		return true
-	})
-	return best, best.idx >= 0
+	return best, found
 }
 
-func (ef *errFlow) classifyAssignment(fn ast.Node, a assignment, depth int) errOrigin {
-	switch {
-	case len(a.rhs) == 0:
+func (ef *errFlow) classifyAssignment(fn ast.Node, a varAssign, depth int) errOrigin {
+	if len(a.rhs) == 0 {
 		return errOrigin{kind: errGood}
-	case len(a.rhs) == a.lhsLen:
-		return ef.classify(fn, a.rhs[a.idx], a.pos, depth)
-	case len(a.rhs) == 1:
-		if call, ok := unparen(a.rhs[0]).(*ast.CallExpr); ok {
-			return ef.classifyCall(fn, call, a.idx, depth)
-		}
+	}
+	switch value, call := a.value(); {
+	case value != nil:
+		return ef.classify(fn, value, a.pos, depth)
+	case call != nil:
+		return ef.classifyCall(fn, call, a.idx, depth)
 	}
 	return errOrigin{}
 }
@@ -642,7 +518,7 @@ func isHTTPRoundTrip(f *types.Func) bool {
 		return false
 	}
 	if sig.Recv() == nil {
-		return f.Pkg().Path() == "net/http" && (f.Name() == "Get" || f.Name() == "Head" || f.Name() == "Post" || f.Name() == "PostForm")
+		return isPkgFunc(f, "net/http", httpHelpers...)
 	}
 	if f.Name() != "Do" && f.Name() != "RoundTrip" {
 		return false

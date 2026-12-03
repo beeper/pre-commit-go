@@ -58,13 +58,14 @@ func runDM(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
+// httpHelpers are the functions and Client methods of net/http that build a request and send it.
+var httpHelpers = []string{"Get", "Head", "Post", "PostForm"}
+
 // isHTTPClientCall matches a request sent through an HTTP client: Get, Head, Post and PostForm, as
 // functions or Client methods, and Client.Do, in net/http or a fork like fhttp. Every error they return
 // is a *url.Error, which exhttp.IsNetworkError recognises.
 func isHTTPClientCall(f *types.Func) bool {
-	switch f.Name() {
-	case "Do", "Get", "Head", "Post", "PostForm":
-	default:
+	if f.Name() != "Do" && !slices.Contains(httpHelpers, f.Name()) {
 		return false
 	}
 	if f.Pkg() == nil || !isHTTPPackage(f.Pkg()) {

@@ -65,13 +65,7 @@ func parseStatusChain(info *types.Info, e ast.Expr, seen map[ast.Node]bool) *sta
 	}
 	if lit, ok := cur.(*ast.CompositeLit); ok {
 		c.known = true
-		for _, elt := range lit.Elts {
-			if kv, ok := elt.(*ast.KeyValueExpr); ok {
-				if key, ok := kv.Key.(*ast.Ident); ok {
-					c.fields[key.Name] = kv.Value
-				}
-			}
-		}
+		c.fields = litFields(lit)
 		c.inner = c.fields["InternalError"]
 	}
 	c.root = cur

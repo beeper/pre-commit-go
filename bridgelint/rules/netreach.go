@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -795,7 +796,7 @@ func isNetworkPrimitive(f *types.Func) bool {
 			return false
 		}
 		recv := recvTypeName(sig)
-		return recv == "Client" && (name == "Get" || name == "Head" || name == "Post" || name == "PostForm")
+		return recv == "Client" && slices.Contains(httpHelpers, name)
 	}
 	if strings.HasPrefix(name, "Dial") {
 		return true
