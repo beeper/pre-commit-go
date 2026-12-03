@@ -200,17 +200,19 @@ Provisioning methods are `ResolveIdentifier`, `CreateGroup`, `CreateChatWithGhos
 
 Clients retry 429 and 502-504 automatically, and login and provisioning requests must not be retried
 behind the user's back, so `RespError`s never use those statuses. Rate limits are `M_LIMIT_EXCEEDED` with
-400, and upstream failures are 500. A chain that calls `WithCanRetry(true)` (direct media waiting on a
+400, and upstream failures are 500. A `RespError` is read the same way however it's built: a literal, a
+`mautrix.M*` variable, `WrapRespErr` or `WrapRespErrManual`, with the `With...()` calls chained on it, and
+the status that counts is the last one set. A chain that calls `WithCanRetry(true)` (direct media waiting on a
 phone, for example) asks for retries deliberately and isn't reported, and neither is a `RespError` in a
 direct media `Download`, which is safe to retry.
 
 | Rule | Severity | Flags |
 |---|---|---|
 | LP001 | error | A login or provisioning method returns a network error instead of a `bridgev2.RespError`, or `CreateLogin` returns a plain error directly in the `default` of a `switch` on the flow ID or in an `if` on it. Other plain errors aren't reported: nothing distinguishes bad input from an internal invariant. |
-| LP002 | error | A `RespError` with status 429, 502, 503 or 504, including `mautrix.MLimitExceeded` without `WithStatus` (429 by default). Autofix sets 400 when the code is `M_LIMIT_EXCEEDED`. |
+| LP002 | error | A `RespError` with status 429, 502, 503 or 504, including `mautrix.MLimitExceeded` without `WithStatus` (429 by default) once it has a method called on it, is converted or is passed to `WrapRespErr`. Autofix sets 400 when the code is `M_LIMIT_EXCEEDED`. |
 | LP004 | warning | A `RespError` status copied from a network error code (`StatusCode: te.Code`). |
-| LP005 | warning | A `RespError` literal without `StatusCode`, which is sent as 500. A literal passed as an `any` argument, like the body of `exhttp.WriteJSONResponse(w, status, body)`, isn't reported, since the writer sets the status. |
-| LP007 | info | A `RespError` literal for a standard Matrix code; use `mautrix.MLimitExceeded.WithMessage(...)` and friends so the status can't drift from the code. Autofix rewrites it (not `&RespError{...}`), with 400 for `M_LIMIT_EXCEEDED`. |
+| LP005 | warning | A `RespError` literal without `StatusCode`, which is sent as 500. For a standard Matrix code the finding names the `mautrix` variable that has its status and carries LP007's autofix. A literal passed as an `any` argument, like the body of `exhttp.WriteJSONResponse(w, status, body)`, isn't reported, since the writer sets the status. |
+| LP007 | info | A `RespError` literal for a standard Matrix code; use `mautrix.MLimitExceeded.WithMessage(...)` and friends so the status can't drift from the code. Autofix rewrites it (not `&RespError{...}`), with 400 for `M_LIMIT_EXCEEDED`. A literal with no status is LP005. In a login method, a literal that would send 404 isn't pointed at `mautrix.MNotFound`, since a 404 there is LP011. |
 | LP008 | info | A login method re-checks a submitted field against the same regex as the field's `Pattern`. |
 | LP009 | warning | A `RespError` literal or `WrapRespErrManual` code ending in `.LOGIN_CANCELLED`, `.LOGIN_TIMED_OUT` or `.LOGIN_DISCONNECTED` when the pinned bridgev2 exports the shared `ErrLoginCancelled`, `ErrLoginTimedOut` or `ErrLoginDisconnected`. Clients and analytics match the shared codes, so use `bridgev2.ErrLoginX.WithMessage(...)`. Autofix rewrites a value literal. |
 | LP010 | info | A login step's `[]LoginInputDataField` literal has an identifier (username, email or phone number) and a password field, and one of them has no `AutofillDomain`, when the pinned bridgev2 has the field. Without a domain, password managers tie the fields to the client's own domain and offer the user's Beeper credentials. A step with a URL, domain or select field, a package with a URL or domain field anywhere (a server the user picks), and a package that assigns `AutofillDomain` outside a literal aren't reported, and neither is a password field on its own, which is often a PIN, token or backup code. |

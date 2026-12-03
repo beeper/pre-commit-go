@@ -19,30 +19,7 @@ var sharedLoginErrors = []struct{ suffix, varName string }{
 }
 
 func runLPLogin(pass *analysis.Pass, pi *pkgInfo) {
-	info := pass.TypesInfo
 	checkCredentialFields(pass, pi)
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if isRespErrorType(info.TypeOf(x)) {
-					checkSharedLoginErrLit(pass, pi, f, x)
-				}
-			case *ast.CallExpr:
-				if isPkgFunc(calleeObj(info, x), pathBridgev2, "WrapRespErrManual") && len(x.Args) == 3 {
-					if code, ok := constString(info, x.Args[1]); ok {
-						if varName, ok := sharedLoginErrorFor(pi, code); ok {
-							report(pass, x.Args[1], LP009, lp009Msg(code, varName))
-						}
-					}
-				}
-			}
-			return true
-		})
-	}
 	if sf := newStartFlow(pass, pi); sf != nil {
 		sf.check()
 	}
@@ -71,23 +48,6 @@ func sharedLoginErrorFor(pi *pkgInfo, code string) (string, bool) {
 
 func lp009Msg(code, varName string) string {
 	return fmt.Sprintf("%s is a bridge-specific copy of a shared login error that clients won't recognise; use bridgev2.%s.WithMessage(...)", code, varName)
-}
-
-// checkSharedLoginErrLit implements LP009 for RespError literals.
-func checkSharedLoginErrLit(pass *analysis.Pass, pi *pkgInfo, file *ast.File, lit *ast.CompositeLit) {
-	re := parseRespErrLit(pass.TypesInfo, lit)
-	if !re.codeKnown {
-		return
-	}
-	varName, ok := sharedLoginErrorFor(pi, re.code)
-	if !ok {
-		return
-	}
-	var opts []reportOpt
-	if fix, ok := lp009Fix(pass, pi, file, re, varName); ok {
-		opts = append(opts, fix)
-	}
-	report(pass, lit, LP009, lp009Msg(re.code, varName), opts...)
 }
 
 func lp009Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, re *respErr, varName string) (reportOpt, bool) {
@@ -276,7 +236,7 @@ func (nf *notFoundFlow) find(fn *ast.FuncDecl, e ast.Expr, depth int) ast.Node {
 		}
 	case *ast.CompositeLit:
 		if isRespErrorType(info.TypeOf(x)) {
-			re := parseRespErrLit(info, x)
+			re := parseRespErr(info, x, nil)
 			if re.statusKnown && re.statusVal == 404 {
 				return x
 			}
@@ -601,7 +561,7 @@ func (kf *kindFlow) find(fr *kindFrame, e ast.Expr, depth int) []ast.Node {
 		}
 	case *ast.CompositeLit:
 		if isRespErrorType(info.TypeOf(x)) {
-			if _, ok := parseRespErrLit(info, x).fields["LoginErrorKind"]; !ok {
+			if !parseRespErr(info, x, nil).hasKind() {
 				return []ast.Node{x}
 			}
 		}

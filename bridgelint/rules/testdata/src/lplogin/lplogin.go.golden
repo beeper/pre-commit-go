@@ -106,6 +106,12 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		return nil, bridgev2.WrapRespErrManual(errUpstreamOther, "FI.MAU.EX.GONE", http.StatusNotFound) // want `LP011: SubmitUserInput can return a 404 RespError`
 	case "shared":
 		return nil, bridgev2.ErrLoginTimedOut
+	case "literal":
+		return nil, bridgev2.RespError{ErrCode: "M_NOT_FOUND", Err: "No such user"} // want `LP005: RespError literal without StatusCode is sent as 500; set the status`
+	case "literal 404":
+		return nil, bridgev2.RespError{ErrCode: "M_NOT_FOUND", Err: "No such user", StatusCode: http.StatusNotFound} // want `LP011: SubmitUserInput can return a 404 RespError`
+	case "literal 400":
+		return nil, bridgev2.RespError(mautrix.MNotFound.WithMessage("No such user").WithStatus(http.StatusBadRequest)) // want `LP007: RespError literal for M_NOT_FOUND`
 	}
 	return nil, nil
 }

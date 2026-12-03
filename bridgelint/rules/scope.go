@@ -374,3 +374,16 @@ func inspectFunc(body *ast.BlockStmt, fn func(ast.Node) bool) {
 		return fn(n)
 	})
 }
+
+// litFields returns the keyed fields of a struct literal.
+func litFields(lit *ast.CompositeLit) map[string]ast.Expr {
+	fields := map[string]ast.Expr{}
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if key, ok := kv.Key.(*ast.Ident); ok {
+				fields[key.Name] = kv.Value
+			}
+		}
+	}
+	return fields
+}
