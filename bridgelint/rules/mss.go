@@ -61,7 +61,11 @@ func runMSS(pass *analysis.Pass) (any, error) {
 			continue
 		}
 		hint := ""
-		if len(classifiers) > 0 && !callsAny(pass, pi, fd.Body, classifiers, 2) {
+		usesClassifier := func(call *ast.CallExpr) bool {
+			f, ok := calleeObj(pass.TypesInfo, call).(*types.Func)
+			return ok && classifiers[f.Origin()]
+		}
+		if len(classifiers) > 0 && !pi.calls(fd.Body, 2, usesClassifier) {
 			hint = fmt.Sprintf(" (this package has %s to tell its errors apart)", strings.Join(classifierNames(classifiers), ", "))
 		}
 		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
@@ -227,26 +231,6 @@ func classifierNames(m map[*types.Func]bool) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-func callsAny(pass *analysis.Pass, pi *pkgInfo, body ast.Node, fns map[*types.Func]bool, depth int) bool {
-	if len(fns) == 0 || body == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if f, ok := calleeObj(pass.TypesInfo, call).(*types.Func); ok && fns[f.Origin()] {
-				found = true
-			} else if depth > 0 {
-				if fd := pi.declOf(call); fd != nil && callsAny(pass, pi, fd.Body, fns, depth-1) {
-					found = true
-				}
-			}
-		}
-		return !found
-	})
-	return found
 }
 
 // checkBlockingSends implements GR007 for a Matrix handler.

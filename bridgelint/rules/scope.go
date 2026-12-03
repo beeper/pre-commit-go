@@ -4,11 +4,13 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/types"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/cfg"
 	"golang.org/x/tools/go/types/typeutil"
 )
 
@@ -389,4 +391,36 @@ func litFields(lit *ast.CompositeLit) map[string]ast.Expr {
 		}
 	}
 	return fields
+}
+
+// calls reports whether body makes a call that match accepts, itself or through same-package functions up
+// to depth calls away.
+func (pi *pkgInfo) calls(body ast.Node, depth int, match func(*ast.CallExpr) bool) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && !found {
+			if match(call) {
+				found = true
+			} else if fd := pi.declOf(call); fd != nil && depth > 0 {
+				found = pi.calls(fd.Body, depth-1, match)
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// blocksAfter returns the blocks control can reach after leaving b.
+func blocksAfter(b *cfg.Block) map[*cfg.Block]bool {
+	after := map[*cfg.Block]bool{}
+	work := slices.Clone(b.Succs)
+	for len(work) > 0 {
+		next := work[len(work)-1]
+		work = work[:len(work)-1]
+		if !after[next] {
+			after[next] = true
+			work = append(work, next.Succs...)
+		}
+	}
+	return after
 }

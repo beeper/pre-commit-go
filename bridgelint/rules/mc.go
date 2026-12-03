@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/cfg"
@@ -409,21 +410,10 @@ func infoReachable(pass *analysis.Pass, g *cfg.CFG, src ast.Node, obj types.Obje
 			return true
 		}
 	}
-	seen := map[*cfg.Block]bool{start: true}
-	queue := append([]*cfg.Block(nil), start.Succs...)
-	for len(queue) > 0 {
-		b := queue[0]
-		queue = queue[1:]
-		if seen[b] {
-			continue
+	for b := range blocksAfter(start) {
+		if b != start && slices.ContainsFunc(b.Nodes, sets) {
+			return true
 		}
-		seen[b] = true
-		for _, n := range b.Nodes {
-			if sets(n) {
-				return true
-			}
-		}
-		queue = append(queue, b.Succs...)
 	}
 	return false
 }

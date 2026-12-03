@@ -501,36 +501,17 @@ func checkLogoutRemote(pass *analysis.Pass, pi *pkgInfo) {
 		if scope&ScopeLifecycle == 0 || fd.Name.Name != "LogoutRemote" {
 			continue
 		}
-		if !callsMatching(pass, pi, fd.Body, stopNameRegex, 1) {
+		stops := func(call *ast.CallExpr) bool {
+			switch fun := unparen(call.Fun).(type) {
+			case *ast.Ident:
+				return stopNameRegex.MatchString(fun.Name)
+			case *ast.SelectorExpr:
+				return stopNameRegex.MatchString(fun.Sel.Name)
+			}
+			return false
+		}
+		if !pi.calls(fd.Body, 1, stops) {
 			report(pass, fd.Name, GR013, "LogoutRemote doesn't disconnect the client, so its loops keep running after logout")
 		}
 	}
-}
-
-func callsMatching(pass *analysis.Pass, pi *pkgInfo, body ast.Node, re *regexp.Regexp, depth int) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || found {
-			return !found
-		}
-		var name string
-		switch fun := unparen(call.Fun).(type) {
-		case *ast.Ident:
-			name = fun.Name
-		case *ast.SelectorExpr:
-			name = fun.Sel.Name
-		}
-		if re.MatchString(name) {
-			found = true
-			return false
-		}
-		if depth > 0 {
-			if fd := pi.declOf(call); fd != nil && callsMatching(pass, pi, fd.Body, re, depth-1) {
-				found = true
-			}
-		}
-		return !found
-	})
-	return found
 }

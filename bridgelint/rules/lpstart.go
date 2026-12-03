@@ -267,22 +267,10 @@ func (sf *startFlow) summary(f *types.Func) *stepSummary {
 	}
 	reach := map[*cfg.Block]map[*cfg.Block]bool{}
 	reachable := func(from, to *cfg.Block) bool {
-		set, ok := reach[from]
-		if !ok {
-			set = map[*cfg.Block]bool{}
-			work := append([]*cfg.Block(nil), from.Succs...)
-			for len(work) > 0 {
-				b := work[len(work)-1]
-				work = work[:len(work)-1]
-				if set[b] {
-					continue
-				}
-				set[b] = true
-				work = append(work, b.Succs...)
-			}
-			reach[from] = set
+		if reach[from] == nil {
+			reach[from] = blocksAfter(from)
 		}
-		return set[to]
+		return reach[from][to]
 	}
 	sort.Slice(nets, func(i, j int) bool { return nets[i].call.Pos() < nets[j].call.Pos() })
 	sort.Slice(rets, func(i, j int) bool { return rets[i].ret.Pos() < rets[j].ret.Pos() })
