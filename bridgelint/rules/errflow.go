@@ -168,20 +168,18 @@ func (ef *errFlow) originOfReturn(fn ast.Node, ret *ast.ReturnStmt, idx, depth i
 	if ef.rewrittenByDefer(fn, sig, idx) {
 		return errOrigin{kind: errGood}
 	}
-	switch {
-	case len(ret.Results) == sig.Results().Len() && idx < len(ret.Results):
-		if ef.guardedByStatusIs(fn, ret, ret.Results[idx]) {
+	switch value, call := returned(ret, sig, idx); {
+	case value != nil:
+		if ef.guardedByStatusIs(ret, value) {
 			return errOrigin{kind: errGood}
 		}
-		o := ef.classify(fn, ret.Results[idx], ret.Pos(), depth)
+		o := ef.classify(fn, value, ret.Pos(), depth)
 		if v, ok := o.callee.(*types.Var); ok && o.bad() && ef.deferMapsSentinel(fn, sig, idx, v) {
 			return errOrigin{kind: errGood}
 		}
 		return o
-	case len(ret.Results) == 1:
-		if call, ok := unparen(ret.Results[0]).(*ast.CallExpr); ok {
-			return ef.classifyCall(fn, call, idx, depth)
-		}
+	case call != nil:
+		return ef.classifyCall(fn, call, idx, depth)
 	}
 	return errOrigin{}
 }
@@ -223,44 +221,17 @@ func (ef *errFlow) rewrittenByDefer(fn ast.Node, sig *types.Signature, idx int) 
 // `if errors.As(err, &target)` with a target of one of those types: the returned error contains the
 // status, so the caller gets it. S can also be context.Canceled: the caller has gone away, so nobody
 // sees the error.
-func (ef *errFlow) guardedByStatusIs(fn ast.Node, ret *ast.ReturnStmt, e ast.Expr) bool {
-	id, ok := unparen(e).(*ast.Ident)
-	if !ok {
-		return false
-	}
-	v := ef.info.Uses[id]
-	if v == nil {
+func (ef *errFlow) guardedByStatusIs(ret *ast.ReturnStmt, e ast.Expr) bool {
+	v := ef.info.Uses[identOf(e)]
+	if identOf(e) == nil || v == nil {
 		return false
 	}
 	match := func(arg ast.Expr) bool {
-		sel, ok := unparen(arg).(*ast.SelectorExpr)
-		return ef.isStatusTarget(arg) || ok && isPkgFunc(ef.info.Uses[sel.Sel], "context", "Canceled")
+		return ef.isStatusTarget(arg) || isPkgFunc(usedObj(ef.info, arg), "context", "Canceled")
 	}
-	var prev ast.Node = ret
-	for p := ef.pi.parents[ret]; p != nil && p != fn; prev, p = p, ef.pi.parents[p] {
-		switch x := p.(type) {
-		case *ast.IfStmt:
-			if prev == x.Body && ef.condIsStatus(x.Cond, v, match) {
-				return true
-			}
-		case *ast.CaseClause:
-			stmt, ok := prev.(ast.Stmt)
-			if !ok || !ef.inTaglessSwitch(x) || !slices.Contains(x.Body, stmt) {
-				continue
-			}
-			for _, cond := range x.List {
-				if ef.condIsStatus(cond, v, match) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (ef *errFlow) inTaglessSwitch(cc *ast.CaseClause) bool {
-	sw, ok := ef.pi.parents[ef.pi.parents[cc]].(*ast.SwitchStmt)
-	return ok && sw.Tag == nil
+	return ef.pi.guarded(ret, func(conds []ast.Expr, holds bool) bool {
+		return holds && slices.ContainsFunc(conds, func(cond ast.Expr) bool { return ef.condIsStatus(cond, v, match) })
+	})
 }
 
 // isStatusTarget matches the second argument of errors.Is (a status value) or errors.As (a pointer to
@@ -282,12 +253,8 @@ func (ef *errFlow) condIsStatus(cond ast.Expr, v types.Object, match func(ast.Ex
 	if be, ok := cond.(*ast.BinaryExpr); ok && be.Op == token.LAND {
 		return ef.condIsStatus(be.X, v, match) || ef.condIsStatus(be.Y, v, match)
 	}
-	call, ok := cond.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 || !isPkgFunc(calleeObj(ef.info, call), "errors", "Is", "As") {
-		return false
-	}
-	id, ok := unparen(call.Args[0]).(*ast.Ident)
-	return ok && ef.info.Uses[id] == v && match(call.Args[1])
+	err, target, ok := errorsIsAs(ef.info, cond)
+	return ok && identOf(err) != nil && ef.info.Uses[identOf(err)] == v && match(target)
 }
 
 // deferMapsSentinel reports whether a deferred closure in fn replaces the named error result with a
@@ -531,7 +498,7 @@ func (ef *errFlow) classifyErrorf(fn ast.Node, call *ast.CallExpr, depth int) er
 	o := errOrigin{kind: errConstructed, node: call, msg: format}
 	for _, arg := range call.Args[1:] {
 		// Package-level sentinels have fixed text, so formatting one doesn't leak anything.
-		if t := ef.info.TypeOf(arg); isErrorType(t) && !ef.isPkgVar(arg) {
+		if t := ef.info.TypeOf(arg); isErrorType(t) && !isPkgVar(usedObj(ef.info, arg)) {
 			o.formatsErr = true
 		}
 		if isNetworkStatusField(ef.net, ef.info, arg) {
@@ -544,11 +511,8 @@ func (ef *errFlow) classifyErrorf(fn ast.Node, call *ast.CallExpr, depth int) er
 	// Arguments are evaluated before the enclosing statement assigns anything, so look up locals from the
 	// statement's position. Otherwise `err = fmt.Errorf("...: %w", err)` resolves err to itself forever.
 	at := call.Pos()
-	for p := ef.pi.parents[call]; p != nil; p = ef.pi.parents[p] {
-		if _, ok := p.(ast.Stmt); ok {
-			at = p.Pos()
-			break
-		}
+	if stmt := enclosing[ast.Stmt](ef.pi, call); stmt != nil {
+		at = stmt.Pos()
 	}
 	for _, argIdx := range wrapVerbArgs(format) {
 		if argIdx+1 >= len(call.Args) {
@@ -565,20 +529,6 @@ func (ef *errFlow) classifyErrorf(fn ast.Node, call *ast.CallExpr, depth int) er
 		}
 	}
 	return o
-}
-
-func (ef *errFlow) isPkgVar(e ast.Expr) bool {
-	var id *ast.Ident
-	switch x := unparen(e).(type) {
-	case *ast.Ident:
-		id = x
-	case *ast.SelectorExpr:
-		id = x.Sel
-	default:
-		return false
-	}
-	v, ok := ef.info.Uses[id].(*types.Var)
-	return ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
 }
 
 func netOf(pass *analysis.Pass) *netReach {
@@ -606,12 +556,8 @@ func isNetworkStatusField(net *netReach, info *types.Info, e ast.Expr) bool {
 	if !ok || selection.Kind() != types.FieldVal {
 		return false
 	}
-	t := selection.Recv()
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	return ok && named.Obj().Pkg() != nil && net.pkgReaches(named.Obj().Pkg())
+	named := namedType(selection.Recv())
+	return named != nil && named.Obj().Pkg() != nil && net.pkgReaches(named.Obj().Pkg())
 }
 
 // wrapVerbArgs returns the operand indexes consumed by %w verbs.

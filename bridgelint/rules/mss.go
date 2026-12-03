@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/types"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -14,7 +15,7 @@ import (
 var MSSAnalyzer = &analysis.Analyzer{
 	Name: "mss",
 	Doc:  "message status rules (MSS001-MSS005): Matrix handlers must return truthful, human message statuses",
-	Run:  runMSS,
+	Run:  checks(runMSS),
 
 	Requires: []*analysis.Analyzer{NetAnalyzer, ErrAnalyzer},
 }
@@ -36,18 +37,10 @@ var errorOnlyLogged = map[string]bool{
 	"HandleMatrixViewingChat": true,
 }
 
-func runMSS(pass *analysis.Pass) (any, error) {
-	if len(pass.Files) == 0 {
-		return nil, nil
-	}
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
-	cfg := ConfigFor(pass)
+func runMSS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	ef := errFlowFor(pass, readStatus)
 	if !pi.isBridge {
-		return nil, nil
+		return
 	}
 	classifiers := findClassifiers(pi, cfg)
 
@@ -87,7 +80,6 @@ func runMSS(pass *analysis.Pass) (any, error) {
 	eachStatusChain(pi, func(c *statusChain) {
 		checkStatusChain(pass, ef, c)
 	})
-	return nil, nil
 }
 
 func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
@@ -144,50 +136,33 @@ func checkMissingReason(pass *analysis.Pass, c *statusChain) {
 // exprShowsError reports whether e turns an error into text: err.Error(), fmt.Sprint*(..., err).
 func exprShowsError(pass *analysis.Pass, e ast.Expr) bool {
 	info := pass.TypesInfo
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
+	return anyNode(e, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || found {
-			return !found
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 0 && isErrorType(info.TypeOf(sel.X)) && !isLocalErrorType(pass, info.TypeOf(sel.X)) {
-			found = true
+		if !ok {
 			return false
 		}
-		if isPkgFunc(calleeObj(info, call), "fmt", "Sprintf", "Sprint", "Sprintln") {
-			for _, arg := range call.Args {
-				if isErrorType(info.TypeOf(arg)) {
-					found = true
-					return false
-				}
-			}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 0 && isErrorType(info.TypeOf(sel.X)) && !isLocalErrorType(pass, info.TypeOf(sel.X)) {
+			return true
 		}
-		return true
+		return isPkgFunc(calleeObj(info, call), "fmt", "Sprintf", "Sprint", "Sprintln") &&
+			slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return isErrorType(info.TypeOf(arg)) })
 	})
-	return found
 }
 
 // mentionsTimeout reports whether e is a timeout: one of the standard deadline sentinels, or a call to
 // net.Error's Timeout method. A library's own timeout error isn't recognisable without being told, and
 // guessing from the name of the variable holding it flagged unrelated code.
 func mentionsTimeout(info *types.Info, e ast.Expr) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
+	return anyNode(e, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if obj := info.Uses[x.Sel]; obj != nil && obj.Pkg() != nil {
-				if (obj.Pkg().Path() == "context" && obj.Name() == "DeadlineExceeded") || (obj.Pkg().Path() == "os" && obj.Name() == "ErrDeadlineExceeded") {
-					found = true
-				}
-			}
+			return isPkgFunc(info.Uses[x.Sel], "context", "DeadlineExceeded") || isPkgFunc(info.Uses[x.Sel], "os", "ErrDeadlineExceeded")
 		case *ast.CallExpr:
-			if obj, ok := calleeObj(info, x).(*types.Func); ok && obj.Name() == "Timeout" && isNamed(recvType(obj), "net", "Error") {
-				found = true
-			}
+			obj, ok := calleeObj(info, x).(*types.Func)
+			return ok && obj.Name() == "Timeout" && isNamed(recvType(obj), "net", "Error")
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
 // findClassifiers returns package functions shaped func(error) string|int that call errors.As, plus configured ones.
@@ -210,12 +185,9 @@ func findClassifiers(pi *pkgInfo, cfg *Config) map[*types.Func]bool {
 		if !ok || basic.Info()&(types.IsString|types.IsInteger) == 0 || !classifierNameRegex.MatchString(obj.Name()) {
 			continue
 		}
-		callsAs := false
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pi.pass.TypesInfo, call), "errors", "As", "AsType") {
-				callsAs = true
-			}
-			return !callsAs
+		callsAs := anyNode(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			return ok && isPkgFunc(calleeObj(pi.pass.TypesInfo, call), "errors", "As", "AsType")
 		})
 		if callsAs {
 			out[obj] = true
@@ -290,23 +262,13 @@ func hasReceiveCase(pi *pkgInfo, cc *ast.CommClause) bool {
 // another package of its module that isn't a network library. Its Error method is the bridge's own text
 // (often a fixed user-facing notice), not a raw error from a library.
 func isLocalErrorType(pass *analysis.Pass, t types.Type) bool {
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok || types.IsInterface(named) || named.Obj().Pkg() == nil {
+	named := namedType(t)
+	if named == nil || types.IsInterface(named) || named.Obj().Pkg() == nil {
 		return false
 	}
 	pkg := named.Obj().Pkg()
 	if pkg == pass.Pkg {
 		return true
 	}
-	if pass.Module == nil || pass.Module.Path == "" {
-		return false
-	}
-	if path := pkg.Path(); path != pass.Module.Path && !strings.HasPrefix(path, pass.Module.Path+"/") {
-		return false
-	}
-	r, _ := pass.ResultOf[NetAnalyzer].(*netReach)
-	return !r.pkgReaches(pkg)
+	return pass.Module != nil && pass.Module.Path != "" && pathWithin(pkg.Path(), pass.Module.Path) && !netOf(pass).pkgReaches(pkg)
 }

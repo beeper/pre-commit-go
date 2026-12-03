@@ -320,19 +320,13 @@ func betterWitness(old, w *stepWitness) bool {
 
 // returnedStep follows the step a return statement returns.
 func (sf *startFlow) returnedStep(fd *ast.FuncDecl, sig *types.Signature, idx int, ret *ast.ReturnStmt) stepValue {
-	switch {
-	case len(ret.Results) == 0:
-		res := sig.Results().At(idx)
-		if res.Name() == "" {
-			return stepValue{cls: stepUnknown}
-		}
-		return sf.varStep(fd, res, map[types.Object]bool{})
-	case len(ret.Results) == sig.Results().Len():
-		return sf.exprStep(fd, ret.Results[idx], map[types.Object]bool{})
-	case len(ret.Results) == 1:
-		if call, ok := unparen(ret.Results[0]).(*ast.CallExpr); ok {
-			return sf.callStep(fd, call, idx)
-		}
+	switch value, call := returned(ret, sig, idx); {
+	case value != nil:
+		return sf.exprStep(fd, value, map[types.Object]bool{})
+	case call != nil:
+		return sf.callStep(fd, call, idx)
+	case len(ret.Results) == 0 && sig.Results().At(idx).Name() != "":
+		return sf.varStep(fd, sig.Results().At(idx), map[types.Object]bool{})
 	}
 	return stepValue{cls: stepUnknown}
 }

@@ -85,13 +85,7 @@ func checkCredentialFields(pass *analysis.Pass, pi *pkgInfo) {
 		return
 	}
 	info := pass.TypesInfo
-	isField := func(e ast.Expr) bool {
-		t := info.TypeOf(e)
-		if p, ok := t.(*types.Pointer); ok {
-			t = p.Elem()
-		}
-		return isNamed(t, pathBridgev2, "LoginInputDataField")
-	}
+	isField := func(t types.Type) bool { return isNamed(t, pathBridgev2, "LoginInputDataField") }
 	fieldInfo := func(lit *ast.CompositeLit) (typ string, hasDomain bool) {
 		fields := litFields(lit)
 		typ, _ = constString(info, fields["Type"])
@@ -100,39 +94,30 @@ func checkCredentialFields(pass *analysis.Pass, pi *pkgInfo) {
 	}
 	var steps [][]*ast.CompositeLit
 	skip := false
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
+	inspectFiles(pass, func(n ast.Node) bool {
+		x, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if isField(x) {
-					if typ, _ := fieldInfo(x); typ == "url" || typ == "domain" {
-						skip = true
-					}
-					return true
-				}
-				slice, ok := info.TypeOf(x).(*types.Slice)
-				if !ok || !isNamed(slice.Elem(), pathBridgev2, "LoginInputDataField") {
-					return true
-				}
-				var fields []*ast.CompositeLit
-				for _, elt := range x.Elts {
-					if lit, ok := unparen(elt).(*ast.CompositeLit); ok {
-						fields = append(fields, lit)
-					}
-				}
-				steps = append(steps, fields)
-			case *ast.AssignStmt:
-				for _, lhs := range x.Lhs {
-					if sel, ok := unparen(lhs).(*ast.SelectorExpr); ok && sel.Sel.Name == "AutofillDomain" && isField(sel.X) {
-						skip = true
-					}
-				}
+		if isField(info.TypeOf(x)) {
+			if typ, _ := fieldInfo(x); typ == "url" || typ == "domain" {
+				skip = true
 			}
 			return true
-		})
+		}
+		if slice, ok := info.TypeOf(x).(*types.Slice); ok && isField(slice.Elem()) {
+			var fields []*ast.CompositeLit
+			for _, elt := range x.Elts {
+				if lit, ok := unparen(elt).(*ast.CompositeLit); ok {
+					fields = append(fields, lit)
+				}
+			}
+			steps = append(steps, fields)
+		}
+		return true
+	})
+	for _, f := range pass.Files {
+		skip = skip || !isTestFile(pass, f) && assignsField(info, f, "AutofillDomain", isField)
 	}
 	if skip {
 		return
@@ -267,20 +252,7 @@ func newKindFlow(pi *pkgInfo) *respFlow {
 	if obj, _, _ := types.LookupFieldOrMethod(reType.Type(), false, pi.bridgev2, "LoginErrorKind"); obj == nil {
 		return nil
 	}
-	setsKind := false
-	for _, f := range pass.Files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			if as, ok := n.(*ast.AssignStmt); ok {
-				for _, lhs := range as.Lhs {
-					if sel, ok := unparen(lhs).(*ast.SelectorExpr); ok && sel.Sel.Name == "LoginErrorKind" && isRespErrorType(pass.TypesInfo.TypeOf(sel.X)) {
-						setsKind = true
-					}
-				}
-			}
-			return !setsKind
-		})
-	}
-	if setsKind {
+	if slices.ContainsFunc(pass.Files, func(f *ast.File) bool { return assignsField(pass.TypesInfo, f, "LoginErrorKind", isRespErrorType) }) {
 		return nil
 	}
 	// bridgev2's own errors are tagged, or left untagged, by the framework: they aren't built here.

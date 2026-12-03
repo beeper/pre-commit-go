@@ -14,7 +14,7 @@ import (
 var GRAnalyzer = &analysis.Analyzer{
 	Name: "gr",
 	Doc:  "general reliability rules (GR001-GR013) found repeatedly in bridge audits",
-	Run:  runGR,
+	Run:  checks(runGR),
 }
 
 var (
@@ -22,11 +22,7 @@ var (
 	stopNameRegex    = regexp.MustCompile(`(?i)disconnect|stop|close|cancel|shutdown`)
 )
 
-func runGR(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
+func runGR(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	for _, f := range pass.Files {
 		if isTestFile(pass, f) {
 			continue
@@ -53,7 +49,6 @@ func runGR(pass *analysis.Pass) (any, error) {
 			checkLogoutRemote(pass, pi)
 		}
 	}
-	return nil, nil
 }
 
 func isHTTPResponse(t types.Type) bool {
@@ -253,24 +248,17 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 
 // setsGetBody reports whether fd sets Request.GetBody, which lets the body be replayed on a retry.
 func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
-	found := false
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+	return anyNode(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if sel, ok := info.Selections[x]; ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request") {
-				found = true
-			}
+			sel, ok := info.Selections[x]
+			return ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request")
 		case *ast.CompositeLit:
-			if !isHTTPStruct(info.TypeOf(x), "Request") {
-				return true
-			}
-			if _, ok := litField(x, "GetBody"); ok {
-				found = true
-			}
+			_, ok := litField(x, "GetBody")
+			return ok && isHTTPStruct(info.TypeOf(x), "Request")
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
 // checkExits implements GR004.

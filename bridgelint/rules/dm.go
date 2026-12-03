@@ -13,22 +13,15 @@ import (
 var DMAnalyzer = &analysis.Analyzer{
 	Name: "dm",
 	Doc:  "direct media rules (DM001-DM002): Download must map upstream failures to RespErrors, since the media proxy sends any other error as 404",
-	Run:  runDM,
+	Run:  checks(runDM),
 
 	Requires: []*analysis.Analyzer{ErrAnalyzer},
 }
 
-func runDM(pass *analysis.Pass) (any, error) {
-	if len(pass.Files) == 0 {
-		return nil, nil
-	}
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
+func runDM(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	ef := errFlowFor(pass, readMedia)
 	if !pi.isBridge {
-		return nil, nil
+		return
 	}
 	proxied := "the media proxy sends it as 404, so clients treat the media as gone"
 	if !ef.transportMapped {
@@ -54,7 +47,6 @@ func runDM(pass *analysis.Pass) (any, error) {
 			}
 		})
 	}
-	return nil, nil
 }
 
 // httpHelpers are the functions and Client methods of net/http that build a request and send it.
@@ -94,11 +86,8 @@ func (ef *errFlow) libErrorType(t types.Type) *types.TypeName {
 	if !ef.directMedia || !isErrorType(t) || isRespErrorType(t) {
 		return nil
 	}
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok || named.Obj().Pkg() == nil {
+	named := namedType(t)
+	if named == nil || named.Obj().Pkg() == nil {
 		return nil
 	}
 	pkg := named.Obj().Pkg()
@@ -169,8 +158,8 @@ func (ef *errFlow) caseRulesOut(cc *ast.CaseClause, prev ast.Node, check typeChe
 	if !isStmt || body == nil || !slices.Contains(cc.Body, st) {
 		return false
 	}
-	sw, _ := ef.pi.parents[body].(*ast.SwitchStmt)
-	if sw == nil || sw.Tag != nil {
+	sw := ef.pi.taglessSwitch(cc)
+	if sw == nil {
 		return false
 	}
 	if len(cc.List) == 1 {

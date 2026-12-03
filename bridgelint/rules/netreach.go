@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -266,97 +267,39 @@ func runNet(pass *analysis.Pass) (any, error) {
 	}
 
 	// Mark callers of network functions, then resolve interface calls against the methods found so far,
-	// until nothing changes.
-	var work []*types.Func
-	for obj := range r.local {
-		work = append(work, obj)
-	}
-	propagate := func() {
-		for len(work) > 0 {
-			obj := work[len(work)-1]
-			work = work[:len(work)-1]
-			for _, caller := range callers[obj] {
-				if !r.local[caller] {
-					r.local[caller] = true
-					work = append(work, caller)
+	// until nothing changes. Direct reach follows only direct calls, among the functions that reach the
+	// network at all, and interface calls resolve as they do for any reach.
+	spread := func(marked, among map[*types.Func]bool, callers map[*types.Func][]*types.Func, refs func(*node) map[ifaceRef]bool) {
+		work := slices.Collect(maps.Keys(marked))
+		for {
+			markCallers(marked, callers, work)
+			work = work[:0]
+			for obj, n := range nodes {
+				if marked[obj] || among != nil && !among[obj] {
+					continue
+				}
+				for ref := range refs(n) {
+					if r.resolve(ref) {
+						marked[obj] = true
+						work = append(work, obj)
+						break
+					}
 				}
 			}
-		}
-	}
-	for {
-		propagate()
-		changed := false
-		for obj, n := range nodes {
-			if r.local[obj] {
-				continue
-			}
-			for ref := range n.refs {
-				if r.resolve(ref) {
-					r.local[obj] = true
-					work = append(work, obj)
-					changed = true
-					break
-				}
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-
-	// Direct reach follows only direct calls. Interface calls resolve as they do for any reach.
-	work = work[:0]
-	for obj := range r.direct {
-		work = append(work, obj)
-	}
-	for {
-		for len(work) > 0 {
-			obj := work[len(work)-1]
-			work = work[:len(work)-1]
-			for _, caller := range directCallers[obj] {
-				if !r.direct[caller] {
-					r.direct[caller] = true
-					work = append(work, caller)
-				}
-			}
-		}
-		for obj, n := range nodes {
-			if r.direct[obj] || !r.local[obj] {
-				continue
-			}
-			for ref := range n.directRefs {
-				if r.resolve(ref) {
-					r.direct[obj] = true
-					work = append(work, obj)
-					break
-				}
-			}
-		}
-		if len(work) == 0 {
-			break
-		}
-	}
-
-	var hiddenWork []*types.Func
-	for obj := range r.hidden {
-		hiddenWork = append(hiddenWork, obj)
-	}
-	for len(hiddenWork) > 0 {
-		obj := hiddenWork[len(hiddenWork)-1]
-		hiddenWork = hiddenWork[:len(hiddenWork)-1]
-		for _, caller := range callers[obj] {
-			if !r.hidden[caller] {
-				r.hidden[caller] = true
-				hiddenWork = append(hiddenWork, caller)
+			if len(work) == 0 {
+				return
 			}
 		}
 	}
+	spread(r.local, nil, callers, func(n *node) map[ifaceRef]bool { return n.refs })
+	spread(r.direct, r.local, directCallers, func(n *node) map[ifaceRef]bool { return n.directRefs })
+	markCallers(r.hidden, callers, slices.Collect(maps.Keys(r.hidden)))
 
 	// Functions that don't reach the network carry the interface calls they and their callees make that
 	// are still unresolved.
 	unresolved := map[*types.Func]map[ifaceRef]bool{}
 	r.unresolved = unresolved
-	work = work[:0]
+	var work []*types.Func
 	for obj, n := range nodes {
 		if r.local[obj] {
 			r.network = true
@@ -678,7 +621,7 @@ func (r *netReach) importedDirect(f *types.Func) (network, direct bool, refs []i
 func (r *netReach) configured(path string) bool {
 	for _, prefix := range r.cfg.NetworkPackages {
 		prefix = strings.TrimSuffix(prefix, "/...")
-		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+		if pathWithin(path, prefix) {
 			return true
 		}
 	}
@@ -773,7 +716,7 @@ func notFollowed(path string) bool {
 	if !strings.Contains(first, ".") {
 		return true
 	}
-	return path == pathBridgev2 || strings.HasPrefix(path, pathBridgev2+"/") || path == "go.mau.fi/util" || strings.HasPrefix(path, "go.mau.fi/util/")
+	return pathWithin(path, pathBridgev2) || pathWithin(path, "go.mau.fi/util")
 }
 
 // isNetworkPrimitive matches the standard library calls that do network I/O: an HTTP round trip, a dial,
@@ -808,11 +751,7 @@ func isNetworkPrimitive(f *types.Func) bool {
 }
 
 func recvTypeName(sig *types.Signature) string {
-	t := sig.Recv().Type()
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	if named, ok := types.Unalias(t).(*types.Named); ok {
+	if named := namedType(sig.Recv().Type()); named != nil {
 		return named.Obj().Name()
 	}
 	return ""
@@ -827,16 +766,6 @@ func asFuncLit(e ast.Expr) *ast.FuncLit {
 func funcRef(info *types.Info, e ast.Expr) *types.Func {
 	f, _ := usedObj(info, e).(*types.Func)
 	return f
-}
-
-func usedObj(info *types.Info, e ast.Expr) types.Object {
-	switch x := unparen(e).(type) {
-	case *ast.Ident:
-		return info.Uses[x]
-	case *ast.SelectorExpr:
-		return info.Uses[x.Sel]
-	}
-	return nil
 }
 
 func isFuncValue(info *types.Info, e ast.Expr) bool {
@@ -894,14 +823,23 @@ func receivedChans(info *types.Info, body *ast.BlockStmt) map[types.Object]bool 
 
 // sendsTo reports whether body sends on one of chans.
 func sendsTo(info *types.Info, body *ast.BlockStmt, chans map[types.Object]bool) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if send, ok := n.(*ast.SendStmt); ok {
-			if id, ok := unparen(send.Chan).(*ast.Ident); ok && chans[info.Uses[id]] {
-				found = true
+	return anyNode(body, func(n ast.Node) bool {
+		send, ok := n.(*ast.SendStmt)
+		return ok && chans[usedObj(info, send.Chan)]
+	})
+}
+
+// markCallers adds to marked the functions that call one of from, and their callers.
+func markCallers(marked map[*types.Func]bool, callers map[*types.Func][]*types.Func, from []*types.Func) {
+	work := slices.Clone(from)
+	for len(work) > 0 {
+		obj := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, caller := range callers[obj] {
+			if !marked[caller] {
+				marked[caller] = true
+				work = append(work, caller)
 			}
 		}
-		return !found
-	})
-	return found
+	}
 }

@@ -190,16 +190,7 @@ func (ef *errFlow) isStatusExpr(e ast.Expr) bool {
 	if t := ef.info.TypeOf(e); t != nil && (isNamed(t, pathBridgev2, "MessageStatus") || isRespErrorType(t)) {
 		return true
 	}
-	var id *ast.Ident
-	switch x := e.(type) {
-	case *ast.SelectorExpr:
-		id = x.Sel
-	case *ast.Ident:
-		id = x
-	default:
-		return false
-	}
-	v, ok := ef.info.Uses[id].(*types.Var)
+	v, ok := usedObj(ef.info, e).(*types.Var)
 	return ok && v.Pkg() != nil && v.Pkg().Path() == pathBridgev2
 }
 
@@ -209,7 +200,7 @@ func (ef *errFlow) inModule(path string) bool {
 	if ef.factPass == nil || ef.modulePath == "" || path == ef.pi.pass.Pkg.Path() {
 		return false
 	}
-	return path == ef.modulePath || strings.HasPrefix(path, ef.modulePath+"/")
+	return pathWithin(path, ef.modulePath)
 }
 
 // importedOrigin returns the origin of an error returned by f, a function in another package of the

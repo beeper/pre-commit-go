@@ -3,6 +3,7 @@ package rules
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"slices"
 	"sort"
@@ -220,13 +221,25 @@ func (pi *pkgInfo) funcsWithScope(s Scope) []*ast.FuncDecl {
 
 // enclosingFunc returns the innermost FuncDecl or FuncLit containing n.
 func (pi *pkgInfo) enclosingFunc(n ast.Node) ast.Node {
-	for p := pi.parents[n]; p != nil; p = pi.parents[p] {
-		switch p.(type) {
-		case *ast.FuncDecl, *ast.FuncLit:
-			return p
-		}
+	lit, decl := enclosing[*ast.FuncLit](pi, n), enclosing[*ast.FuncDecl](pi, n)
+	if lit != nil {
+		return lit
+	}
+	if decl != nil {
+		return decl
 	}
 	return nil
+}
+
+// enclosing returns the innermost node of type T that n is inside, or the zero value.
+func enclosing[T ast.Node](pi *pkgInfo, n ast.Node) T {
+	for p := pi.parents[n]; p != nil; p = pi.parents[p] {
+		if t, ok := p.(T); ok {
+			return t
+		}
+	}
+	var none T
+	return none
 }
 
 func isPkgFunc(fn types.Object, path string, names ...string) bool {
@@ -248,18 +261,21 @@ func calleeObj(info *types.Info, call *ast.CallExpr) types.Object {
 	return typeutil.Callee(info, call)
 }
 
-func isNamed(t types.Type, path, name string) bool {
-	if t == nil {
-		return false
-	}
+// namedType returns the named type t is, or points to, and nil for any other type.
+func namedType(t types.Type) *types.Named {
 	if p, ok := t.(*types.Pointer); ok {
 		t = p.Elem()
 	}
-	n, ok := types.Unalias(t).(*types.Named)
-	if !ok || n.Obj().Pkg() == nil {
-		return false
+	if t == nil {
+		return nil
 	}
-	return n.Obj().Pkg().Path() == path && n.Obj().Name() == name
+	n, _ := types.Unalias(t).(*types.Named)
+	return n
+}
+
+func isNamed(t types.Type, path, name string) bool {
+	n := namedType(t)
+	return n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == path && n.Obj().Name() == name
 }
 
 // httpStructFields are fields that net/http's Request and Response have and an API's own type with the
@@ -273,14 +289,8 @@ var httpStructFields = map[string][]string{
 // net/http's type of that name. The package isn't checked: net/http forks like fhttp declare their own
 // Request and Response.
 func isHTTPStruct(t types.Type, name string) bool {
-	if t == nil {
-		return false
-	}
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok || named.Obj().Name() != name {
+	named := namedType(t)
+	if named == nil || named.Obj().Name() != name {
 		return false
 	}
 	st, ok := named.Underlying().(*types.Struct)
@@ -396,18 +406,14 @@ func litFields(lit *ast.CompositeLit) map[string]ast.Expr {
 // calls reports whether body makes a call that match accepts, itself or through same-package functions up
 // to depth calls away.
 func (pi *pkgInfo) calls(body ast.Node, depth int, match func(*ast.CallExpr) bool) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok && !found {
-			if match(call) {
-				found = true
-			} else if fd := pi.declOf(call); fd != nil && depth > 0 {
-				found = pi.calls(fd.Body, depth-1, match)
-			}
+	return anyNode(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || match(call) {
+			return ok
 		}
-		return !found
+		fd := pi.declOf(call)
+		return fd != nil && depth > 0 && pi.calls(fd.Body, depth-1, match)
 	})
-	return found
 }
 
 // blocksAfter returns the blocks control can reach after leaving b.
@@ -423,4 +429,157 @@ func blocksAfter(b *cfg.Block) map[*cfg.Block]bool {
 		}
 	}
 	return after
+}
+
+// anyNode reports whether match accepts a node of the tree at root.
+func anyNode(root ast.Node, match func(ast.Node) bool) bool {
+	found := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		found = found || n != nil && match(n)
+		return !found
+	})
+	return found
+}
+
+// inspectFiles walks the package's files, other than its tests.
+func inspectFiles(pass *analysis.Pass, fn func(ast.Node) bool) {
+	for _, f := range pass.Files {
+		if !isTestFile(pass, f) {
+			ast.Inspect(f, fn)
+		}
+	}
+}
+
+// usedObj returns the object e names, as an identifier or a selector.
+func usedObj(info *types.Info, e ast.Expr) types.Object {
+	switch x := unparen(e).(type) {
+	case *ast.Ident:
+		return info.Uses[x]
+	case *ast.SelectorExpr:
+		return info.Uses[x.Sel]
+	}
+	return nil
+}
+
+// usesObj reports whether e mentions obj.
+func usesObj(info *types.Info, e ast.Node, obj types.Object) bool {
+	return anyNode(e, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		return ok && info.Uses[id] == obj
+	})
+}
+
+// isPkgVar reports whether obj is a package-level variable.
+func isPkgVar(obj types.Object) bool {
+	v, ok := obj.(*types.Var)
+	return ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+}
+
+// errorsIsAs matches errors.Is(err, target) and errors.As(err, &target), and returns their arguments.
+func errorsIsAs(info *types.Info, e ast.Expr) (err, target ast.Expr, ok bool) {
+	call, isCall := unparen(e).(*ast.CallExpr)
+	if !isCall || len(call.Args) != 2 || !isPkgFunc(calleeObj(info, call), "errors", "Is", "As") {
+		return nil, nil, false
+	}
+	return call.Args[0], call.Args[1], true
+}
+
+// assignsField reports whether the code at root assigns the field name of a value isType accepts, which
+// the fields of a literal don't show.
+func assignsField(info *types.Info, root ast.Node, name string, isType func(types.Type) bool) bool {
+	return anyNode(root, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		return ok && slices.ContainsFunc(as.Lhs, func(lhs ast.Expr) bool {
+			sel, ok := unparen(lhs).(*ast.SelectorExpr)
+			return ok && sel.Sel.Name == name && isType(info.TypeOf(sel.X))
+		})
+	})
+}
+
+// checks wraps the run function of an analyzer that only reports, with what they all start with: a config
+// that can't be read fails the run, and a package without files has nothing to check.
+func checks(run func(pass *analysis.Pass, pi *pkgInfo, cfg *Config)) func(*analysis.Pass) (any, error) {
+	return func(pass *analysis.Pass) (any, error) {
+		if err := ConfigError(pass); err != nil {
+			return nil, err
+		}
+		if len(pass.Files) > 0 {
+			run(pass, infoFor(pass), ConfigFor(pass))
+		}
+		return nil, nil
+	}
+}
+
+// taglessSwitch returns the switch cc is a case of when it has no tag, so its cases are conditions.
+func (pi *pkgInfo) taglessSwitch(cc *ast.CaseClause) *ast.SwitchStmt {
+	if sw, ok := pi.parents[pi.parents[cc]].(*ast.SwitchStmt); ok && sw.Tag == nil {
+		return sw
+	}
+	return nil
+}
+
+// guarded reports whether fn accepts one of the conditions n runs under in its function: the condition
+// of an if, with whether n is in its body (holds) or its else, and the expressions of a tagless switch
+// case that n is in the body of.
+func (pi *pkgInfo) guarded(n ast.Node, fn func(conds []ast.Expr, holds bool) bool) bool {
+	prev := n
+	for p := pi.parents[n]; p != nil; prev, p = p, pi.parents[p] {
+		switch x := p.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			return false
+		case *ast.IfStmt:
+			if (prev == x.Body || prev == x.Else) && fn([]ast.Expr{x.Cond}, prev == x.Body) {
+				return true
+			}
+		case *ast.CaseClause:
+			if st, ok := prev.(ast.Stmt); ok && slices.Contains(x.Body, st) && pi.taglessSwitch(x) != nil && fn(x.List, true) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// returned returns what a return statement of a function with this signature gives result idx: an
+// expression, or the call whose results it passes on. Both are nil for a return with no values.
+func returned(ret *ast.ReturnStmt, sig *types.Signature, idx int) (value ast.Expr, call *ast.CallExpr) {
+	switch {
+	case len(ret.Results) == sig.Results().Len() && idx < len(ret.Results):
+		return ret.Results[idx], nil
+	case len(ret.Results) == 1:
+		call, _ = unparen(ret.Results[0]).(*ast.CallExpr)
+	}
+	return nil, call
+}
+
+// pathWithin reports whether the import path is root or a package under it.
+func pathWithin(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+// storedIn returns the expression a composite literal, or its address, is assigned to or declared as, and
+// nil when it's used any other way.
+func (pi *pkgInfo) storedIn(lit *ast.CompositeLit) ast.Expr {
+	var value ast.Expr = lit
+	for {
+		switch p := pi.parents[value].(type) {
+		case *ast.ParenExpr:
+			value = p
+			continue
+		case *ast.UnaryExpr:
+			if p.Op == token.AND {
+				value = p
+				continue
+			}
+		case *ast.AssignStmt:
+			if i := slices.Index(p.Rhs, value); i >= 0 && len(p.Lhs) == len(p.Rhs) {
+				return p.Lhs[i]
+			}
+		case *ast.ValueSpec:
+			if i := slices.Index(p.Values, value); i >= 0 && i < len(p.Names) {
+				return p.Names[i]
+			}
+		}
+		return nil
+	}
 }

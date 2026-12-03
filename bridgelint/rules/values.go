@@ -211,15 +211,3 @@ func deferredAssigns(info *types.Info, body *ast.BlockStmt, res *types.Var, fn f
 		return true
 	})
 }
-
-// usesObj reports whether e mentions obj.
-func usesObj(info *types.Info, e ast.Node, obj types.Object) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == obj {
-			found = true
-		}
-		return !found
-	})
-	return found
-}

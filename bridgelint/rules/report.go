@@ -235,15 +235,11 @@ func parseIgnore(text string) *ignoreEntry {
 var BLAnalyzer = &analysis.Analyzer{
 	Name: "bl",
 	Doc:  "suppression hygiene (BL000): every bridgelint:ignore names the rules it suppresses and why",
-	Run:  runBL,
+	Run:  checks(runBL),
 }
 
-func runBL(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
+func runBL(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	checkIgnores(pass)
-	return nil, nil
 }
 
 func checkIgnores(pass *analysis.Pass) {

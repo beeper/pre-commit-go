@@ -14,34 +14,25 @@ import (
 var MCAnalyzer = &analysis.Analyzer{
 	Name: "mc",
 	Doc:  "Matrix content rules (MC001-MC003): avatar hashes, media info and capabilities that clients depend on",
-	Run:  runMC,
+	Run:  checks(runMC),
 }
 
-func runMC(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
+func runMC(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	inspectFiles(pass, func(n ast.Node) bool {
+		var body *ast.BlockStmt
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			body = fn.Body
+		case *ast.FuncLit:
+			body = fn.Body
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			var body *ast.BlockStmt
-			switch fn := n.(type) {
-			case *ast.FuncDecl:
-				body = fn.Body
-			case *ast.FuncLit:
-				body = fn.Body
-			}
-			if body != nil {
-				checkAvatarHash(pass, body)
-				checkMediaInfo(pass, body)
-			}
-			return true
-		})
-	}
+		if body != nil {
+			checkAvatarHash(pass, body)
+			checkMediaInfo(pass, body)
+		}
+		return true
+	})
 	checkGIFCapability(pass)
-	return nil, nil
 }
 
 // compositeOf returns the composite literal e builds, looking through & and parentheses.
@@ -75,25 +66,12 @@ func isStringConst(info *types.Info, e ast.Expr) bool {
 }
 
 // literalTargets maps each composite literal assigned or declared in body to the expression it's stored in.
-func literalTargets(body ast.Node) map[*ast.CompositeLit]string {
-	targets := map[*ast.CompositeLit]string{}
+func literalTargets(pi *pkgInfo, body ast.Node) map[*ast.CompositeLit]ast.Expr {
+	targets := map[*ast.CompositeLit]ast.Expr{}
 	ast.Inspect(body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			if len(x.Lhs) == len(x.Rhs) {
-				for i, rhs := range x.Rhs {
-					if lit := compositeOf(rhs); lit != nil {
-						targets[lit] = types.ExprString(x.Lhs[i])
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			for i, name := range x.Names {
-				if i < len(x.Values) {
-					if lit := compositeOf(x.Values[i]); lit != nil {
-						targets[lit] = name.Name
-					}
-				}
+		if lit, ok := n.(*ast.CompositeLit); ok {
+			if target := pi.storedIn(lit); target != nil {
+				targets[lit] = target
 			}
 		}
 		return true
@@ -107,7 +85,7 @@ func literalTargets(body ast.Node) map[*ast.CompositeLit]string {
 func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	info := pass.TypesInfo
 	isAvatar := func(e ast.Expr) bool { return isNamed(info.TypeOf(e), pathBridgev2, "Avatar") }
-	targets := literalTargets(body)
+	targets := literalTargets(infoFor(pass), body)
 	hashAssigned := map[string]bool{}
 	type built struct {
 		lit     *ast.CompositeLit
@@ -142,7 +120,7 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 			}
 			_, hasHash := litField(x, "Hash")
 			if target, ok := targets[x]; ok {
-				litFor[target] = built{x, hasHash}
+				litFor[types.ExprString(target)] = built{x, hasHash}
 			}
 			mxc, hasMXC := litField(x, "MXC")
 			// A constant MXC is a fixed avatar, which never needs a later update to get through.
@@ -161,7 +139,7 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 		var target string
 		for lit, t := range targets {
 			if v, ok := litField(lit, "MXC"); ok && v == kv {
-				target = t
+				target = types.ExprString(t)
 			}
 		}
 		if target != "" && hashAssigned[target] {
@@ -195,7 +173,7 @@ func isMessageContent(info *types.Info, e ast.Expr) bool {
 // files, so a GIF without it shows as a still photo and iOS saves voice notes as unplayable .bin files.
 func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	info := pass.TypesInfo
-	targets := literalTargets(body)
+	targets := literalTargets(infoFor(pass), body)
 	// Locals that start as content literals without Info, keyed by variable.
 	fresh := map[types.Object]*ast.CompositeLit{}
 	for lit, target := range targets {
@@ -205,7 +183,7 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 		if _, ok := litField(lit, "Info"); ok {
 			continue
 		}
-		if obj := localVar(info, body, target, lit); obj != nil {
+		if obj := localVar(info, body, target); obj != nil {
 			fresh[obj] = lit
 		}
 	}
@@ -258,7 +236,7 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 			_, file := litField(x, "File")
 			var obj types.Object
 			if target, ok := targets[x]; ok {
-				obj = localVar(info, body, target, x)
+				obj = localVar(info, body, target)
 			}
 			if obj != nil {
 				if url || file {
@@ -292,24 +270,14 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	}
 }
 
-// localVar resolves target to a variable declared in body, or nil.
-func localVar(info *types.Info, body *ast.BlockStmt, target string, lit *ast.CompositeLit) types.Object {
-	var obj types.Object
-	ast.Inspect(body, func(n ast.Node) bool {
-		if obj != nil {
-			return false
+// localVar returns the variable target names when it's declared in body, or nil.
+func localVar(info *types.Info, body *ast.BlockStmt, target ast.Expr) types.Object {
+	if id := identOf(target); id != nil {
+		if v, ok := info.ObjectOf(id).(*types.Var); ok && v.Pos() >= body.Pos() && v.Pos() < body.End() {
+			return v
 		}
-		id, ok := n.(*ast.Ident)
-		if ok && id.Name == target {
-			if o, ok := info.Defs[id].(*types.Var); ok && o.Pos() >= body.Pos() && o.Pos() < body.End() {
-				obj = o
-			} else if o, ok := info.Uses[id].(*types.Var); ok && o.Pos() >= body.Pos() && o.Pos() < body.End() && id.Pos() < lit.Pos() {
-				obj = o
-			}
-		}
-		return true
-	})
-	return obj
+	}
+	return nil
 }
 
 // anonymousContentDropsInfo reports whether a content literal that isn't stored in a local can't get an
@@ -424,37 +392,32 @@ func checkGIFCapability(pass *analysis.Pass) {
 	info := pass.TypesInfo
 	declaresGIF := false
 	var gifEntries []ast.Node
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.Ident:
-				if c, ok := info.Uses[x].(*types.Const); ok && c.Pkg() != nil && c.Pkg().Path() == pathEvent && c.Name() == "CapMsgGIF" {
-					declaresGIF = true
+	inspectFiles(pass, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			if c, ok := info.Uses[x].(*types.Const); ok && c.Pkg() != nil && c.Pkg().Path() == pathEvent && c.Name() == "CapMsgGIF" {
+				declaresGIF = true
+			}
+		case *ast.BasicLit:
+			if isConstValue(info, x, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "fi.mau.gif" }) {
+				declaresGIF = true
+			}
+		case *ast.CompositeLit:
+			if !isNamed(info.TypeOf(x), pathEvent, "FileFeatureMap") {
+				return true
+			}
+			for _, elt := range x.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok || !isConstValue(info, kv.Key, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "m.image" }) {
+					continue
 				}
-			case *ast.BasicLit:
-				if isConstValue(info, x, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "fi.mau.gif" }) {
-					declaresGIF = true
-				}
-			case *ast.CompositeLit:
-				if !isNamed(info.TypeOf(x), pathEvent, "FileFeatureMap") {
-					return true
-				}
-				for _, elt := range x.Elts {
-					kv, ok := elt.(*ast.KeyValueExpr)
-					if !ok || !isConstValue(info, kv.Key, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "m.image" }) {
-						continue
-					}
-					if entry := gifMimeEntry(pass, kv.Value); entry != nil {
-						gifEntries = append(gifEntries, entry)
-					}
+				if entry := gifMimeEntry(pass, kv.Value); entry != nil {
+					gifEntries = append(gifEntries, entry)
 				}
 			}
-			return true
-		})
-	}
+		}
+		return true
+	})
 	if declaresGIF {
 		return
 	}

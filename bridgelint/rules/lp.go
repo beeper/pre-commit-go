@@ -15,7 +15,7 @@ import (
 var LPAnalyzer = &analysis.Analyzer{
 	Name: "lp",
 	Doc:  "login and provisioning rules (LP001-LP013): failures must be RespErrors with HTTP statuses that clients won't retry automatically",
-	Run:  runLP,
+	Run:  checks(runLP),
 
 	Requires: []*analysis.Analyzer{NetAnalyzer, ErrAnalyzer},
 }
@@ -203,15 +203,10 @@ func (c *respErr) rewritable(pi *pkgInfo, info *types.Info) bool {
 
 // mautrixRespVar returns the package-level RespError of mautrix that e names, like mautrix.MNotFound.
 func mautrixRespVar(info *types.Info, e ast.Expr) *types.Var {
-	id, _ := e.(*ast.Ident)
-	if sel, ok := e.(*ast.SelectorExpr); ok {
-		id = sel.Sel
+	if v := usedObj(info, e); isPkgVar(v) && v.Pkg().Path() == pathMautrix && isRespErrorType(v.Type()) {
+		return v.(*types.Var)
 	}
-	v, ok := info.Uses[id].(*types.Var)
-	if !ok || v.Pkg() == nil || v.Pkg().Path() != pathMautrix || v.Parent() != v.Pkg().Scope() || !isRespErrorType(v.Type()) {
-		return nil
-	}
-	return v
+	return nil
 }
 
 func standardCodeOf(varName string) (string, bool) {
@@ -300,7 +295,7 @@ func checkRespErr(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr) 
 	sc, standard := standardCodes[c.code]
 	standard = standard && c.codeKnown
 	if standard && sc.status == 404 && (c.status == nil || c.statusKnown && c.statusVal == 404) {
-		if fd := enclosingFuncDecl(pi, c.lit); fd != nil && pi.scopes[fd]&ScopeLogin != 0 {
+		if fd := enclosing[*ast.FuncDecl](pi, c.lit); fd != nil && pi.scopes[fd]&ScopeLogin != 0 {
 			standard = false
 		}
 	}
@@ -321,17 +316,10 @@ func checkRespErr(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr) 
 	}
 }
 
-func runLP(pass *analysis.Pass) (any, error) {
-	if len(pass.Files) == 0 {
-		return nil, nil
-	}
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
+func runLP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	ef := errFlowFor(pass, readLogin)
 	if !pi.isBridge {
-		return nil, nil
+		return
 	}
 	info := pass.TypesInfo
 
@@ -354,7 +342,6 @@ func runLP(pass *analysis.Pass) (any, error) {
 	eachRespErr(pass, func(file *ast.File, c *respErr) {
 		checkRespErr(pass, pi, file, c)
 	})
-	return nil, nil
 }
 
 // standardVarSelector matches mautrix.MLimitExceeded.ErrCode and returns "MLimitExceeded".
@@ -498,16 +485,7 @@ func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret *as
 	if basic, ok := flowID.Type().(*types.Basic); !ok || basic.Kind() != types.String {
 		return false
 	}
-	usesFlowID := func(e ast.Node) bool {
-		found := false
-		ast.Inspect(e, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && pass.TypesInfo.Uses[id] == flowID {
-				found = true
-			}
-			return !found
-		})
-		return found
-	}
+	usesFlowID := func(e ast.Node) bool { return usesObj(pass.TypesInfo, e, flowID) }
 	switch parent := pi.parents[ret].(type) {
 	case *ast.CaseClause:
 		sw, ok := pi.parents[pi.parents[parent]].(*ast.SwitchStmt)
@@ -569,13 +547,7 @@ func regexpPattern(info *types.Info, pi *pkgInfo, e ast.Expr) (string, bool) {
 			return stringArg(info, x, 0)
 		}
 	case *ast.Ident, *ast.SelectorExpr:
-		var id *ast.Ident
-		if s, ok := x.(*ast.SelectorExpr); ok {
-			id = s.Sel
-		} else {
-			id = x.(*ast.Ident)
-		}
-		if v, ok := info.Uses[id].(*types.Var); ok && v.Pkg() == pi.pass.Pkg && v.Parent() == v.Pkg().Scope() {
+		if v := usedObj(info, x); isPkgVar(v) && v.Pkg() == pi.pass.Pkg {
 			if init := pi.pkgVar(v).init; init != nil {
 				return regexpPattern(info, pi, init)
 			}
@@ -617,7 +589,7 @@ func loginFieldPatterns(pass *analysis.Pass) map[string]bool {
 // package-level variable that only direct media code uses. Media fetches are safe to retry, so the
 // statuses clients retry automatically are the right ones there.
 func inDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
-	if fd := enclosingFuncDecl(pi, e); fd != nil {
+	if fd := enclosing[*ast.FuncDecl](pi, e); fd != nil {
 		return pi.scopes[fd]&ScopeDirectMedia != 0
 	}
 	return usedOnlyInDirectMedia(pi, info, e)
@@ -634,16 +606,8 @@ func isTrue(info *types.Info, e ast.Expr) bool {
 // usedOnlyInDirectMedia reports whether e initialises a package-level variable that only direct media
 // functions use, like a shared "not ready" error that Download returns.
 func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
-	var spec *ast.ValueSpec
-	for p := pi.parents[e]; p != nil && spec == nil; p = pi.parents[p] {
-		switch x := p.(type) {
-		case *ast.ValueSpec:
-			spec = x
-		case *ast.FuncLit, *ast.FuncDecl:
-			return false
-		}
-	}
-	if spec == nil {
+	spec := enclosing[*ast.ValueSpec](pi, e)
+	if spec == nil || pi.enclosingFunc(e) != nil {
 		return false
 	}
 	objs := map[types.Object]bool{}
@@ -661,19 +625,10 @@ func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
 			continue
 		}
 		used = true
-		fd := enclosingFuncDecl(pi, id)
+		fd := enclosing[*ast.FuncDecl](pi, id)
 		if fd == nil || pi.scopes[fd]&ScopeDirectMedia == 0 {
 			return false
 		}
 	}
 	return used
-}
-
-func enclosingFuncDecl(pi *pkgInfo, n ast.Node) *ast.FuncDecl {
-	for p := pi.parents[n]; p != nil; p = pi.parents[p] {
-		if fd, ok := p.(*ast.FuncDecl); ok {
-			return fd
-		}
-	}
-	return nil
 }
