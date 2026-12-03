@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -83,17 +82,16 @@ func (o errOrigin) severity() int {
 }
 
 type errFlow struct {
-	pi       *pkgInfo
-	info     *types.Info
-	cfg      *Config
-	mappers  []string
-	visiting map[*ast.FuncDecl]bool
+	pi      *pkgInfo
+	info    *types.Info
+	cfg     *Config
+	mappers []string
+	fo      *follower
 
 	reading    errReading
 	factPass   *analysis.Pass
 	modulePath string
 	net        *netReach
-	deferCache map[ast.Node]bool
 
 	// Set for direct media, where what matters is whether the media proxy can tell a transport error
 	// from an upstream rejection.
@@ -103,7 +101,7 @@ type errFlow struct {
 }
 
 func newErrFlow(pass *analysis.Pass, pi *pkgInfo, cfg *Config, mappers []string) *errFlow {
-	return &errFlow{pi: pi, info: pi.pass.TypesInfo, cfg: cfg, mappers: mappers, net: netOf(pass), visiting: map[*ast.FuncDecl]bool{}, deferCache: map[ast.Node]bool{}}
+	return &errFlow{pi: pi, info: pi.pass.TypesInfo, cfg: cfg, mappers: mappers, net: netOf(pass), fo: newFollower(pi)}
 }
 
 // forDirectMedia makes ef classify errors the way the media proxy sees them. Errors from an HTTP client
@@ -147,91 +145,99 @@ func errorResultIndex(sig *types.Signature) int {
 	return -1
 }
 
-// returnedErrors calls fn for the error expression of every return statement in body.
-func (ef *errFlow) returnedErrors(fn ast.Node, idx int, cb func(ret *ast.ReturnStmt, origin errOrigin)) {
-	inspectFunc(funcBody(fn), func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok {
-			return true
-		}
-		origin := ef.originOfReturn(fn, ret, idx, ef.cfg.HelperDepth)
-		cb(ret, origin)
-		return true
-	})
+// returnedErrors calls cb for each place result idx of fn comes from, a return statement or an assignment
+// in a deferred closure, with what the error there is.
+func (ef *errFlow) returnedErrors(fn ast.Node, idx int, cb func(node ast.Node, origin errOrigin)) {
+	fr := ef.pi.frame(fn, ef.cfg.HelperDepth)
+	srcs, _ := ef.fo.results(fr, idx, func(v *types.Var) flowAtom { return ef.settles(fr, v) })
+	for _, s := range srcs {
+		cb(s.node, ef.ofResult(fr, idx, s))
+	}
 }
 
-func (ef *errFlow) originOfReturn(fn ast.Node, ret *ast.ReturnStmt, idx, depth int) errOrigin {
-	sig := funcType(ef.info, fn)
-	if sig == nil {
+// ofResult classifies one of the places a function's error result comes from.
+func (ef *errFlow) ofResult(fr *frame, idx int, s source) errOrigin {
+	o := ef.ofSource(s)
+	// A raw sentinel is fine when a deferred closure replaces exactly that one:
+	// `if errors.Is(err, v) { err = <status> }`. What it's replaced with is classified where it's assigned.
+	if v, ok := o.callee.(*types.Var); ok && o.bad() && s.fr == fr {
+		named := funcType(ef.info, fr.fn).Results().At(idx)
+		mapped := false
+		ef.pi.deferred(funcBody(fr.fn), func(lit *ast.FuncLit) {
+			mapped = mapped || named.Name() != "" && !ef.pi.keeps(lit, named, func(cond ast.Node, want bool) bool {
+				e, isExpr := cond.(ast.Expr)
+				err, target, ok := errorsIsAs(ef.info, e)
+				return isExpr && ok && !want && usedObj(ef.info, err) == named && usedObj(ef.info, target) == v
+			})
+		})
+		if mapped {
+			return errOrigin{kind: errGood}
+		}
+	}
+	return o
+}
+
+func (ef *errFlow) ofSource(s source) errOrigin {
+	switch {
+	case s.settled, s.zero:
+		return errOrigin{kind: errGood}
+	case s.unknown:
 		return errOrigin{}
 	}
-	if ef.rewrittenByDefer(fn, sig, idx) {
-		return errOrigin{kind: errGood}
+	done, ok := ef.fo.once(s)
+	if !ok {
+		return errOrigin{}
 	}
-	switch value, call := returned(ret, sig, idx); {
-	case value != nil:
-		if ef.guardedByStatusIs(ret, value) {
-			return errOrigin{kind: errGood}
-		}
-		o := ef.classify(fn, value, ret.Pos(), depth)
-		if v, ok := o.callee.(*types.Var); ok && o.bad() && ef.deferMapsSentinel(fn, sig, idx, v) {
-			return errOrigin{kind: errGood}
-		}
-		return o
-	case call != nil:
-		return ef.classifyCall(fn, call, idx, depth)
+	defer done()
+	if s.call != nil {
+		return ef.classifyCall(s.fr, s.call, s.idx)
 	}
-	return errOrigin{}
+	return ef.classify(s.fr, s.expr)
 }
 
-// rewrittenByDefer reports whether fn has a deferred closure that maps every error it returns: it
-// reassigns its named error result from a call that takes the error, at most under an `err != nil` check.
-// The value at each return statement isn't what the caller gets, so it isn't classified. Deferred code
-// that only maps some errors doesn't count.
-func (ef *errFlow) rewrittenByDefer(fn ast.Node, sig *types.Signature, idx int) bool {
-	if idx < 0 || idx >= sig.Results().Len() || sig.Results().At(idx).Name() == "" {
-		return false
-	}
-	if v, ok := ef.deferCache[fn]; ok {
-		return v
-	}
-	result := sig.Results().At(idx)
-	found := false
-	deferredAssigns(ef.info, funcBody(fn), result, func(value ast.Expr, path []ast.Node) {
-		if _, isCall := unparen(value).(*ast.CallExpr); !isCall || !usesObj(ef.info, value, result) {
-			return
+// worst returns the origin to report for a value that can come from several places: the worst of them,
+// marked partial when some couldn't be classified.
+func (ef *errFlow) worst(srcs []source, classify func(s source) errOrigin) errOrigin {
+	var worst errOrigin
+	unknown, internal := len(srcs) == 0, false
+	for _, s := range srcs {
+		o := classify(s)
+		unknown = unknown || o.kind == errUnknown || o.partial
+		internal = internal || o.kind == errInternal
+		if o.severity() > worst.severity() {
+			worst = o
 		}
-		// Every if statement around the assignment checks result != nil.
-		for _, n := range path {
-			if ifs, ok := n.(*ast.IfStmt); ok {
-				be, ok := ifs.Cond.(*ast.BinaryExpr)
-				if !ok || be.Op != token.NEQ || identOf(be.X) == nil || ef.info.Uses[identOf(be.X)] != result || !isNilIdent(ef.info, be.Y) {
-					return
+	}
+	switch {
+	case worst.bad():
+	case unknown:
+		worst = errOrigin{}
+	case internal:
+		worst = errOrigin{kind: errInternal}
+	default:
+		worst = errOrigin{kind: errGood}
+	}
+	worst.partial = unknown
+	return worst
+}
+
+// settles returns what a branch has to establish about the error v for it to need no mapping: it's nil,
+// it contains a message status or RespError (or context.Canceled: the caller has gone away, so nobody
+// sees it), or, for direct media, it isn't the library error type the function checked for.
+func (ef *errFlow) settles(fr *frame, v *types.Var) flowAtom {
+	return func(cond ast.Node, want bool) bool {
+		if isNilTest(ef.info, cond, v, want) {
+			return true
+		}
+		if e, isExpr := cond.(ast.Expr); isExpr && want {
+			if err, target, ok := errorsIsAs(ef.info, e); ok && usedObj(ef.info, err) == v {
+				if ef.isStatusTarget(target) || isPkgFunc(usedObj(ef.info, target), "context", "Canceled") {
+					return true
 				}
 			}
 		}
-		found = true
-	})
-	ef.deferCache[fn] = found
-	return found
-}
-
-// guardedByStatusIs reports whether ret returns a local error inside `if errors.Is(err, S)` (or a
-// `case errors.Is(err, S):` of a tagless switch), where S is a message status or RespError, or inside
-// `if errors.As(err, &target)` with a target of one of those types: the returned error contains the
-// status, so the caller gets it. S can also be context.Canceled: the caller has gone away, so nobody
-// sees the error.
-func (ef *errFlow) guardedByStatusIs(ret *ast.ReturnStmt, e ast.Expr) bool {
-	v := ef.info.Uses[identOf(e)]
-	if identOf(e) == nil || v == nil {
-		return false
+		return ef.directMedia && ef.rulesOutLibType(fr, cond, want, v)
 	}
-	match := func(arg ast.Expr) bool {
-		return ef.isStatusTarget(arg) || isPkgFunc(usedObj(ef.info, arg), "context", "Canceled")
-	}
-	return ef.pi.guarded(ret, func(conds []ast.Expr, holds bool) bool {
-		return holds && slices.ContainsFunc(conds, func(cond ast.Expr) bool { return ef.condIsStatus(cond, v, match) })
-	})
 }
 
 // isStatusTarget matches the second argument of errors.Is (a status value) or errors.As (a pointer to
@@ -247,43 +253,7 @@ func (ef *errFlow) isStatusTarget(arg ast.Expr) bool {
 	return ef.isStatusExpr(arg)
 }
 
-// condIsStatus reports whether cond is (or is a && conjunct of) errors.Is(v, S) with match(S).
-func (ef *errFlow) condIsStatus(cond ast.Expr, v types.Object, match func(ast.Expr) bool) bool {
-	cond = unparen(cond)
-	if be, ok := cond.(*ast.BinaryExpr); ok && be.Op == token.LAND {
-		return ef.condIsStatus(be.X, v, match) || ef.condIsStatus(be.Y, v, match)
-	}
-	err, target, ok := errorsIsAs(ef.info, cond)
-	return ok && identOf(err) != nil && ef.info.Uses[identOf(err)] == v && match(target)
-}
-
-// deferMapsSentinel reports whether a deferred closure in fn replaces the named error result with a
-// status when it matches the sentinel v: `if errors.Is(err, v) { err = <status> }`.
-func (ef *errFlow) deferMapsSentinel(fn ast.Node, sig *types.Signature, idx int, v *types.Var) bool {
-	if idx < 0 || idx >= sig.Results().Len() || sig.Results().At(idx).Name() == "" {
-		return false
-	}
-	result := sig.Results().At(idx)
-	isSentinel := func(e ast.Expr) bool {
-		id := identOf(e)
-		if sel, ok := unparen(e).(*ast.SelectorExpr); ok {
-			id = sel.Sel
-		}
-		return id != nil && ef.info.Uses[id] == v
-	}
-	found := false
-	deferredAssigns(ef.info, funcBody(fn), result, func(value ast.Expr, path []ast.Node) {
-		if len(path) < 3 || value == nil || !ef.isStatusExpr(value) {
-			return
-		}
-		if ifs, ok := path[len(path)-3].(*ast.IfStmt); ok && ifs.Body == path[len(path)-2] && ef.condIsStatus(ifs.Cond, result, isSentinel) {
-			found = true
-		}
-	})
-	return found
-}
-
-func (ef *errFlow) classify(fn ast.Node, e ast.Expr, at token.Pos, depth int) errOrigin {
+func (ef *errFlow) classify(fr *frame, e ast.Expr) errOrigin {
 	e = unparen(e)
 	if t := ef.info.TypeOf(e); t != nil && !isErrorInterface(t) {
 		if _, isTuple := t.(*types.Tuple); !isTuple {
@@ -305,35 +275,29 @@ func (ef *errFlow) classify(fn ast.Node, e ast.Expr, at token.Pos, depth int) er
 		if !ok {
 			return errOrigin{}
 		}
-		if v.Parent() == v.Pkg().Scope() {
-			return ef.classifyPkgVar(v, x, depth)
+		if isPkgVar(v) {
+			return ef.classifyPkgVar(fr, v, x)
 		}
-		last, assigned := ef.lastAssignment(fn, v, at)
-		if ef.directMedia && ef.ruledOutLibType(fn, x, v, last.pos) {
-			return errOrigin{kind: errGood}
-		}
-		if !assigned {
-			return errOrigin{}
-		}
-		return ef.classifyAssignment(fn, last, depth)
+		srcs, _ := ef.fo.held(fr, v, x, ef.settles(fr, v))
+		return ef.worst(srcs, ef.ofSource)
 	case *ast.SelectorExpr:
-		if v, ok := ef.info.Uses[x.Sel].(*types.Var); ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
-			return ef.classifyPkgVar(v, x, depth)
+		if v, ok := ef.info.Uses[x.Sel].(*types.Var); ok && isPkgVar(v) {
+			return ef.classifyPkgVar(fr, v, x)
 		}
 		return errOrigin{}
 	case *ast.CallExpr:
-		return ef.classifyCall(fn, x, -1, depth)
+		return ef.classifyCall(fr, x, -1)
 	}
 	return errOrigin{}
 }
 
-func (ef *errFlow) classifyPkgVar(v *types.Var, node ast.Node, depth int) errOrigin {
+func (ef *errFlow) classifyPkgVar(fr *frame, v *types.Var, node ast.Node) errOrigin {
 	if v.Pkg() == ef.pi.pass.Pkg {
 		init := ef.pi.pkgVar(v).init
 		if init == nil {
 			return errOrigin{}
 		}
-		o := ef.classify(nil, init, token.NoPos, depth)
+		o := ef.classify(ef.pi.frame(nil, fr.depth), init)
 		if o.kind == errConstructed {
 			o.node = node
 			o.msg = fmt.Sprintf("%s (%q)", v.Name(), o.msg)
@@ -347,32 +311,7 @@ func (ef *errFlow) classifyPkgVar(v *types.Var, node ast.Node, depth int) errOri
 	return errOrigin{kind: errGood}
 }
 
-// lastAssignment finds the last assignment to v before at, by position.
-func (ef *errFlow) lastAssignment(fn ast.Node, v *types.Var, at token.Pos) (varAssign, bool) {
-	var best varAssign
-	found := false
-	for _, a := range scanVar(ef.info, funcBody(fn), v).assigns {
-		if a.pos < at && a.pos > best.pos {
-			best, found = a, true
-		}
-	}
-	return best, found
-}
-
-func (ef *errFlow) classifyAssignment(fn ast.Node, a varAssign, depth int) errOrigin {
-	if len(a.rhs) == 0 {
-		return errOrigin{kind: errGood}
-	}
-	switch value, call := a.value(); {
-	case value != nil:
-		return ef.classify(fn, value, a.pos, depth)
-	case call != nil:
-		return ef.classifyCall(fn, call, a.idx, depth)
-	}
-	return errOrigin{}
-}
-
-func (ef *errFlow) classifyCall(fn ast.Node, call *ast.CallExpr, idx, depth int) errOrigin {
+func (ef *errFlow) classifyCall(fr *frame, call *ast.CallExpr, idx int) errOrigin {
 	if tv, ok := ef.info.Types[call.Fun]; ok && tv.IsType() {
 		return errOrigin{kind: errGood}
 	}
@@ -405,15 +344,20 @@ func (ef *errFlow) classifyCall(fn ast.Node, call *ast.CallExpr, idx, depth int)
 	case isPkgFunc(f, "errors", "Join"):
 		return errOrigin{kind: errJoin, node: call}
 	case isPkgFunc(f, "fmt", "Errorf"):
-		return ef.classifyErrorf(fn, call, depth)
+		return ef.classifyErrorf(fr, call)
 	case isPkgFunc(f, "errors", "Unwrap"):
 		return errOrigin{}
 	}
 	if matchesQualified(f, ef.mappers) {
 		return errOrigin{kind: errGood}
 	}
-	if fd := ef.pi.decls[f]; fd != nil {
-		return ef.funcOrigin(fd, idx, depth)
+	if ef.pi.decls[f] != nil {
+		inner, leave := ef.fo.enter(fr, call)
+		if inner == nil {
+			return errOrigin{}
+		}
+		defer leave()
+		return ef.resultOrigin(inner, idx)
 	}
 	if f.Pkg() == nil {
 		return errOrigin{}
@@ -435,37 +379,20 @@ func (ef *errFlow) classifyCall(fn ast.Node, call *ast.CallExpr, idx, depth int)
 	return errOrigin{kind: errInternal}
 }
 
-// funcOrigin returns the worst error that fd, a function in this package, can return as result idx.
-func (ef *errFlow) funcOrigin(fd *ast.FuncDecl, idx, depth int) errOrigin {
-	if depth <= 0 || ef.visiting[fd] {
-		return errOrigin{}
+// resultOrigin returns the worst error the function in fr can return as result idx.
+func (ef *errFlow) resultOrigin(fr *frame, idx int) errOrigin {
+	srcs, complete := ef.fo.results(fr, idx, func(v *types.Var) flowAtom { return ef.settles(fr, v) })
+	o := ef.worst(srcs, func(s source) errOrigin { return ef.ofResult(fr, idx, s) })
+	o.partial = o.partial || !complete
+	switch {
+	case !o.bad() && o.partial:
+		o.kind = errUnknown
+	case !o.bad():
+		o.kind = errInternal
+	case o.helper == nil && o.via == "":
+		o.helper = fr.decl
 	}
-	ef.visiting[fd] = true
-	defer delete(ef.visiting, fd)
-	var worst errOrigin
-	partial := false
-	inspectFunc(fd.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok {
-			return true
-		}
-		o := ef.originOfReturn(fd, ret, idx, depth-1)
-		if o.kind == errUnknown || o.partial {
-			partial = true
-		}
-		if o.severity() > worst.severity() {
-			worst = o
-			if worst.helper == nil && worst.via == "" {
-				worst.helper = fd
-			}
-		}
-		return true
-	})
-	if worst.kind == errUnknown && !partial {
-		worst.kind = errInternal
-	}
-	worst.partial = partial
-	return worst
+	return o
 }
 
 // isHTTPRoundTrip matches calls that send an HTTP request: net/http's helpers, and Do/RoundTrip methods
@@ -493,7 +420,7 @@ func isHTTPRoundTrip(f *types.Func) bool {
 	return false
 }
 
-func (ef *errFlow) classifyErrorf(fn ast.Node, call *ast.CallExpr, depth int) errOrigin {
+func (ef *errFlow) classifyErrorf(fr *frame, call *ast.CallExpr) errOrigin {
 	format, ok := stringArg(ef.info, call, 0)
 	o := errOrigin{kind: errConstructed, node: call, msg: format}
 	for _, arg := range call.Args[1:] {
@@ -508,17 +435,11 @@ func (ef *errFlow) classifyErrorf(fn ast.Node, call *ast.CallExpr, depth int) er
 	if !ok {
 		return o
 	}
-	// Arguments are evaluated before the enclosing statement assigns anything, so look up locals from the
-	// statement's position. Otherwise `err = fmt.Errorf("...: %w", err)` resolves err to itself forever.
-	at := call.Pos()
-	if stmt := enclosing[ast.Stmt](ef.pi, call); stmt != nil {
-		at = stmt.Pos()
-	}
 	for _, argIdx := range wrapVerbArgs(format) {
 		if argIdx+1 >= len(call.Args) {
 			continue
 		}
-		inner := ef.classify(fn, call.Args[argIdx+1], at, depth)
+		inner := ef.classify(fr, call.Args[argIdx+1])
 		if !inner.bad() {
 			return errOrigin{kind: inner.kind, formatsErr: o.formatsErr, partial: inner.partial}
 		}

@@ -93,7 +93,7 @@ type errFlows [numReadings]*errFlow
 // the analyzers run concurrently and a flow keeps track of what it's in the middle of following.
 func errFlowFor(pass *analysis.Pass, reading errReading) *errFlow {
 	ef := *pass.ResultOf[ErrAnalyzer].(*errFlows)[reading]
-	ef.visiting, ef.deferCache = map[*ast.FuncDecl]bool{}, map[ast.Node]bool{}
+	ef.fo = newFollower(ef.pi)
 	return &ef
 }
 
@@ -149,7 +149,9 @@ func runErr(pass *analysis.Pass) (any, error) {
 
 func (ef *errFlow) summarise(obj *types.Func, fd *ast.FuncDecl, sig *types.Signature, idx int) errSummary {
 	s := errSummary{Statuses: ef.returnsStatuses(fd, sig, idx)}
-	o := ef.funcOrigin(fd, idx, ef.cfg.HelperDepth)
+	ef.fo.fns[fd] = true
+	o := ef.resultOrigin(ef.pi.frame(fd, ef.cfg.HelperDepth-1), idx)
+	delete(ef.fo.fns, fd)
 	if o.bad() {
 		s.Kind, s.Msg, s.FormatsErr, s.FormatsStatus, s.Typed = o.kind, o.msg, o.formatsErr, o.formatsStatus, o.typed
 		s.CalleePkg, s.CalleeName = o.calleePkgName(), o.calleeFuncName()

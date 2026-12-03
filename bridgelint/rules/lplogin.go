@@ -1,9 +1,9 @@
 package rules
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
-	"go/token"
 	"go/types"
 	"slices"
 	"strings"
@@ -154,19 +154,22 @@ func checkLoginErrors(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, notFou
 	if idx < 0 {
 		return
 	}
-	depth := ConfigFor(pass).HelperDepth
-	fr := &respFrame{fn: fd}
-	values, _ := notFound.returnedValues(fd, idx)
-	for _, value := range values {
+	fr := pi.frame(fd, ConfigFor(pass).HelperDepth)
+	srcs, _ := notFound.fo.results(fr, idx, notFound.isNil)
+	for _, s := range srcs {
+		value := cmp.Or[ast.Node](s.expr, exprOrNil(s.call), s.node)
+		if ret, ok := s.node.(*ast.ReturnStmt); ok && len(ret.Results) == 0 {
+			value = ret
+		}
 		// bridgev2 answers a login ID it doesn't know with 404, so clients read a 404 from a login step as
 		// the login being gone.
-		if origins, all := notFound.findReturned(fr, value, idx, depth); all {
+		if origins, all := notFound.ofSource(s); all {
 			report(pass, value, LP011, fmt.Sprintf("%s can return a 404 RespError%s, which clients read as the login having expired; re-issue the step for a fixable mistake, or use another 4xx", fd.Name.Name, builtElsewhere(pass, origins[0], value, " (from %s)", origins[0])))
 		}
 		if kind == nil || isTestFile(pass, fd) {
 			continue
 		}
-		origins, _ := kind.findReturned(fr, value, idx, depth)
+		origins, _ := kind.ofSource(s)
 		for _, origin := range origins {
 			if kind.reported[origin] {
 				continue
@@ -175,6 +178,13 @@ func checkLoginErrors(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, notFou
 			report(pass, origin, LP012, fmt.Sprintf("RespError returned from login method %s%s has no LoginErrorKind; set it in the literal or chain WithLoginErrorKind(mautrix.LoginErrorKind...) so clients and analytics can tell what caused the failure", fd.Name.Name, builtElsewhere(pass, origin, value, " at %s", value)))
 		}
 	}
+}
+
+func exprOrNil(call *ast.CallExpr) ast.Node {
+	if call == nil {
+		return nil
+	}
+	return call
 }
 
 // builtElsewhere formats the position of shown into format when origin, the expression that builds a
@@ -186,47 +196,28 @@ func builtElsewhere(pass *analysis.Pass, origin, value ast.Node, format string, 
 	return fmt.Sprintf(format, shortPos(pass.Fset, shown))
 }
 
-// respFlow follows an error a login method returns back to the RespErrors it can be: through package-level
-// and local variables, the first %w operand of fmt.Errorf (the one clients get), WrapRespErr, a RespError's
-// With...() calls and same-package helpers up to helper_depth, with their parameters bound to the call's
-// arguments, so each branch of a mapper is judged on its own.
+// respFlow follows an error a login method returns back to the RespErrors it can be: through the
+// assignments that reach it, the first %w operand of fmt.Errorf (the one clients get), WrapRespErr, a
+// RespError's With...() calls and same-package helpers up to helper_depth, with their parameters bound to
+// the call's arguments, so each branch of a mapper is judged on its own.
 type respFlow struct {
 	pi   *pkgInfo
 	info *types.Info
+	fo   *follower
 	// judge decides a RespError from the expression that builds it: the node to report, or decided when
 	// it's fine. A value built somewhere else is followed there when judge decides nothing.
-	judge func(c *respErr) (bad ast.Node, decided bool)
-	// settles is the With method that decides what judge looks at whatever it's called on. An assignment
-	// of a variable to itself through other methods, like v = v.WithMessage(...), keeps what v had.
-	settles    string
-	visiting   map[types.Object]bool
-	visitingFn map[*ast.FuncDecl]bool
-	reported   map[ast.Node]bool
+	judge    func(c *respErr) (bad ast.Node, decided bool)
+	reported map[ast.Node]bool
 }
 
-// respFrame is a function being followed, with the arguments its parameters were called with.
-type respFrame struct {
-	fn     *ast.FuncDecl
-	args   map[*types.Var]ast.Expr
-	caller *respFrame
-}
-
-func newRespFlow(pi *pkgInfo, settles string, judge func(c *respErr) (ast.Node, bool)) *respFlow {
-	return &respFlow{
-		pi:         pi,
-		info:       pi.pass.TypesInfo,
-		judge:      judge,
-		settles:    settles,
-		visiting:   map[types.Object]bool{},
-		visitingFn: map[*ast.FuncDecl]bool{},
-		reported:   map[ast.Node]bool{},
-	}
+func newRespFlow(pi *pkgInfo, judge func(c *respErr) (ast.Node, bool)) *respFlow {
+	return &respFlow{pi: pi, info: pi.pass.TypesInfo, fo: newFollower(pi).withArgs(), judge: judge, reported: map[ast.Node]bool{}}
 }
 
 // newNotFoundFlow finds RespErrors sent as 404. A status set explicitly decides it either way, and so
 // does the default of a value built here.
 func newNotFoundFlow(pi *pkgInfo) *respFlow {
-	return newRespFlow(pi, "WithStatus", func(c *respErr) (ast.Node, bool) {
+	return newRespFlow(pi, func(c *respErr) (ast.Node, bool) {
 		if c.status == nil && !c.built() {
 			return nil, false
 		}
@@ -256,7 +247,7 @@ func newKindFlow(pi *pkgInfo) *respFlow {
 		return nil
 	}
 	// bridgev2's own errors are tagged, or left untagged, by the framework: they aren't built here.
-	return newRespFlow(pi, "WithLoginErrorKind", func(c *respErr) (ast.Node, bool) {
+	return newRespFlow(pi, func(c *respErr) (ast.Node, bool) {
 		switch {
 		case c.hasKind():
 			return nil, true
@@ -267,207 +258,100 @@ func newKindFlow(pi *pkgInfo) *respFlow {
 	})
 }
 
-// returnedValues returns the expressions fn returns as result idx, and what deferred closures assign to
-// it. When a deferred closure replaces every non-nil error (unconditionally, or under only an
-// `err != nil` check), the return statements aren't followed. complete is unset when a return statement
-// has no values to follow.
-func (rf *respFlow) returnedValues(fn *ast.FuncDecl, idx int) (values []ast.Expr, complete bool) {
-	sig := funcType(rf.info, fn)
-	if sig == nil || idx >= sig.Results().Len() {
+// ofSource returns the RespErrors one of a value's sources can be that judge reports, and whether
+// everything it can be is one of them.
+func (rf *respFlow) ofSource(s source) ([]ast.Node, bool) {
+	if s.unknown || s.settled || s.zero {
 		return nil, false
 	}
-	named := sig.Results().At(idx)
-	isNamed := func(e ast.Expr) bool {
-		id := identOf(e)
-		return id != nil && rf.info.Uses[id] == named
+	done, ok := rf.fo.once(s)
+	if !ok {
+		return nil, false
 	}
-	replaced := false
-	deferredAssigns(rf.info, fn.Body, named, func(value ast.Expr, path []ast.Node) {
-		if value != nil {
-			values = append(values, value)
-		}
-		if rf.replacesEveryError(path, isNamed) {
-			replaced = true
-		}
-	})
-	if replaced {
-		return values, true
+	defer done()
+	if s.call != nil {
+		return rf.findResult(s.fr, s.call, s.idx)
 	}
-	complete = true
-	inspectFunc(fn.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		switch {
-		case !ok:
-		case len(ret.Results) == sig.Results().Len():
-			values = append(values, ret.Results[idx])
-		case len(ret.Results) == 1:
-			values = append(values, ret.Results[0])
-		default:
-			complete = false
-		}
-		return true
-	})
-	return values, complete
+	return rf.find(s.fr, s.expr)
 }
 
-// replacesEveryError reports whether the last node of path, from the body of a deferred closure, runs for
-// every non-nil error: it's only nested in blocks and in the body of `if err != nil`.
-func (rf *respFlow) replacesEveryError(path []ast.Node, isNamed func(ast.Expr) bool) bool {
-	for i, n := range path[:len(path)-1] {
-		switch x := n.(type) {
-		case *ast.BlockStmt:
-		case *ast.IfStmt:
-			cond, ok := unparen(x.Cond).(*ast.BinaryExpr)
-			if x.Init != nil || !ok || cond.Op != token.NEQ || path[i+1] != x.Body {
-				return false
-			}
-			if !(isNamed(cond.X) && isNilIdent(rf.info, cond.Y) || isNamed(cond.Y) && isNilIdent(rf.info, cond.X)) {
-				return false
-			}
-		default:
-			return false
+// every is ofSource for all of a value's sources. The ones that are nil aren't errors to judge.
+func (rf *respFlow) every(srcs []source) ([]ast.Node, bool) {
+	var nodes []ast.Node
+	found, all := 0, true
+	for _, s := range srcs {
+		if s.zero || s.settled || s.expr != nil && isNilIdent(rf.info, s.expr) {
+			continue
 		}
+		origins, every := rf.ofSource(s)
+		nodes = append(nodes, origins...)
+		found++
+		all = all && every
 	}
-	return true
+	return nodes, all && found > 0
 }
 
-// findReturned is find for a value returned as result idx, which may be a call returning every result.
-func (rf *respFlow) findReturned(fr *respFrame, value ast.Expr, idx, depth int) ([]ast.Node, bool) {
-	if call, ok := unparen(value).(*ast.CallExpr); ok {
-		if tuple, ok := rf.info.TypeOf(call).(*types.Tuple); ok && idx < tuple.Len() {
-			return rf.findResult(fr, call, idx, depth)
-		}
-	}
-	return rf.find(fr, value, depth)
+func (rf *respFlow) isNil(v *types.Var) flowAtom {
+	return func(cond ast.Node, want bool) bool { return isNilTest(rf.info, cond, v, want) }
 }
 
 // find returns the RespErrors e may have been built from that judge reports, and whether every value e
 // can hold is one of them.
-func (rf *respFlow) find(fr *respFrame, e ast.Expr, depth int) ([]ast.Node, bool) {
+func (rf *respFlow) find(fr *frame, e ast.Expr) ([]ast.Node, bool) {
 	c := parseRespErr(rf.info, e, nil)
 	if bad, decided := rf.judge(c); bad != nil {
 		return []ast.Node{bad}, true
 	} else if decided {
 		return nil, false
 	}
-	var id *ast.Ident
-	switch x := c.root.(type) {
-	case *ast.CallExpr:
-		if isPkgFunc(calleeObj(rf.info, x), "fmt", "Errorf") && len(x.Args) > 0 {
+	if call, ok := c.root.(*ast.CallExpr); ok {
+		if isPkgFunc(calleeObj(rf.info, call), "fmt", "Errorf") && len(call.Args) > 0 {
 			// errors.As finds the first wrapped error, in argument order, so a later one is only what's sent
 			// when the first isn't a RespError, which can't be told here.
-			format, _ := constString(rf.info, x.Args[0])
-			if operands := wrapVerbArgs(format); len(operands) > 0 && slices.Min(operands)+1 < len(x.Args) {
-				return rf.find(fr, x.Args[slices.Min(operands)+1], depth)
+			format, _ := constString(rf.info, call.Args[0])
+			if operands := wrapVerbArgs(format); len(operands) > 0 && slices.Min(operands)+1 < len(call.Args) {
+				return rf.find(fr, call.Args[slices.Min(operands)+1])
 			}
 			return nil, false
 		}
-		if sig, ok := rf.info.TypeOf(x.Fun).(*types.Signature); ok && sig.Results().Len() > 0 {
-			return rf.findResult(fr, x, sig.Results().Len()-1, depth)
+		if sig, ok := rf.info.TypeOf(call.Fun).(*types.Signature); ok && sig.Results().Len() > 0 {
+			return rf.findResult(fr, call, sig.Results().Len()-1)
 		}
 		return nil, false
-	case *ast.Ident:
-		id = x
-	case *ast.SelectorExpr:
-		id = x.Sel
 	}
-	v, ok := rf.info.Uses[id].(*types.Var)
-	if !ok || v.Pkg() != rf.pi.pass.Pkg || v.IsField() || rf.visiting[v] {
+	v, ok := usedObj(rf.info, c.root).(*types.Var)
+	if !ok || v.Pkg() != rf.pi.pass.Pkg || v.IsField() {
 		return nil, false
 	}
-	rf.visiting[v] = true
-	defer delete(rf.visiting, v)
-	if v.Parent() == v.Pkg().Scope() {
+	if isPkgVar(v) {
 		if pv := rf.pi.pkgVar(v); pv.init != nil && !pv.changed {
-			return rf.find(nil, pv.init, depth)
+			return rf.find(rf.pi.frame(nil, fr.depth), pv.init)
 		}
 		return nil, false
 	}
-	if fr == nil {
+	// A variable whose address is taken can change in ways that aren't assignments of a value.
+	srcs, addressed := rf.fo.held(fr, v, c.root, rf.isNil(v))
+	if addressed {
 		return nil, false
 	}
-	return rf.findLocal(fr, v, depth)
+	return rf.every(srcs)
 }
 
-// findLocal follows every value assigned to the local variable v, including in closures, and the argument
-// it was called with when it's a parameter that's never assigned. Nothing is found when v can change in a
-// way that isn't an assignment of a value: through its address, in a range clause, or in an assignment
-// that uses v itself, other than through RespError methods that leave judge's answer as it was.
-func (rf *respFlow) findLocal(fr *respFrame, v *types.Var, depth int) ([]ast.Node, bool) {
-	use := scanVar(rf.info, fr.fn.Body, v)
-	if use.addressed || use.ranged {
+// findResult follows every value a same-package function returns as result idx.
+func (rf *respFlow) findResult(fr *frame, call *ast.CallExpr, idx int) ([]ast.Node, bool) {
+	inner, leave := rf.fo.enter(fr, call)
+	if inner == nil {
 		return nil, false
 	}
-	usesV := func(e ast.Expr) bool { return usesObj(rf.info, e, v) }
-	keeps := func(e ast.Expr) bool {
-		c := parseRespErr(rf.info, e, nil)
-		_, settled := c.methods[rf.settles]
-		id, isIdent := c.root.(*ast.Ident)
-		return isIdent && rf.info.Uses[id] == v && c.inner == e && !settled
-	}
-	var nodes []ast.Node
-	values, all := 0, true
-	add := func(found []ast.Node, every bool) {
-		nodes = append(nodes, found...)
-		values++
-		all = all && every
-	}
-	for _, a := range use.assigns {
-		value, call := a.value()
-		switch {
-		case !a.plain:
-			return nil, false
-		case value != nil && keeps(unparen(value)):
-		case value != nil && usesV(value), call != nil && usesV(call), value == nil && call == nil && len(a.rhs) > 0:
-			return nil, false
-		case value != nil && !isNilIdent(rf.info, value):
-			add(rf.find(fr, value, depth))
-		case call != nil:
-			add(rf.findResult(fr, call, a.idx, depth))
-		}
-	}
-	if arg, isParam := fr.args[v]; isParam {
-		if values > 0 {
-			return nil, false
-		}
-		return rf.find(fr.caller, arg, depth)
-	}
-	return nodes, all && values > 0
-}
-
-// findResult follows every value a same-package function returns as result idx, with its parameters
-// bound to the call's arguments.
-func (rf *respFlow) findResult(fr *respFrame, call *ast.CallExpr, idx, depth int) ([]ast.Node, bool) {
-	callee := rf.pi.declOf(call)
-	if callee == nil || depth <= 0 || rf.visitingFn[callee] {
-		return nil, false
-	}
-	sig := funcType(rf.info, callee)
+	defer leave()
+	sig := funcType(rf.info, inner.fn)
 	if sig == nil || idx >= sig.Results().Len() {
 		return nil, false
 	}
 	if rt := sig.Results().At(idx).Type(); !isErrorInterface(rt) && !isRespErrorType(rt) {
 		return nil, false
 	}
-	rf.visitingFn[callee] = true
-	defer delete(rf.visitingFn, callee)
-	inner := &respFrame{fn: callee, args: map[*types.Var]ast.Expr{}, caller: fr}
-	if !sig.Variadic() && sig.Params().Len() == len(call.Args) {
-		for i := 0; i < sig.Params().Len(); i++ {
-			inner.args[sig.Params().At(i)] = call.Args[i]
-		}
-	}
-	values, all := rf.returnedValues(callee, idx)
-	var nodes []ast.Node
-	found := 0
-	for _, value := range values {
-		if isNilIdent(rf.info, value) {
-			continue
-		}
-		origins, every := rf.findReturned(inner, value, idx, depth-1)
-		nodes = append(nodes, origins...)
-		found++
-		all = all && every
-	}
-	return nodes, all && found > 0
+	srcs, complete := rf.fo.results(inner, idx, rf.isNil)
+	nodes, all := rf.every(srcs)
+	return nodes, all && complete
 }

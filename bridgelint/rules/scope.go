@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/cfg"
 	"golang.org/x/tools/go/types/typeutil"
 )
 
@@ -61,6 +60,7 @@ type pkgInfo struct {
 
 	pkgVarsOnce sync.Once
 	pkgVars     map[types.Object]pkgVar
+	flows       sync.Map // *ast.BlockStmt -> *funcFlow
 }
 
 var pkgInfos sync.Map // *types.Package -> *pkgInfo
@@ -355,6 +355,8 @@ func isTestFile(pass *analysis.Pass, n ast.Node) bool {
 
 func funcBody(fn ast.Node) *ast.BlockStmt {
 	switch f := fn.(type) {
+	case *ast.BlockStmt:
+		return f
 	case *ast.FuncDecl:
 		return f.Body
 	case *ast.FuncLit:
@@ -414,21 +416,6 @@ func (pi *pkgInfo) calls(body ast.Node, depth int, match func(*ast.CallExpr) boo
 		fd := pi.declOf(call)
 		return fd != nil && depth > 0 && pi.calls(fd.Body, depth-1, match)
 	})
-}
-
-// blocksAfter returns the blocks control can reach after leaving b.
-func blocksAfter(b *cfg.Block) map[*cfg.Block]bool {
-	after := map[*cfg.Block]bool{}
-	work := slices.Clone(b.Succs)
-	for len(work) > 0 {
-		next := work[len(work)-1]
-		work = work[:len(work)-1]
-		if !after[next] {
-			after[next] = true
-			work = append(work, next.Succs...)
-		}
-	}
-	return after
 }
 
 // anyNode reports whether match accepts a node of the tree at root.
@@ -516,28 +503,6 @@ func (pi *pkgInfo) taglessSwitch(cc *ast.CaseClause) *ast.SwitchStmt {
 		return sw
 	}
 	return nil
-}
-
-// guarded reports whether fn accepts one of the conditions n runs under in its function: the condition
-// of an if, with whether n is in its body (holds) or its else, and the expressions of a tagless switch
-// case that n is in the body of.
-func (pi *pkgInfo) guarded(n ast.Node, fn func(conds []ast.Expr, holds bool) bool) bool {
-	prev := n
-	for p := pi.parents[n]; p != nil; prev, p = p, pi.parents[p] {
-		switch x := p.(type) {
-		case *ast.FuncDecl, *ast.FuncLit:
-			return false
-		case *ast.IfStmt:
-			if (prev == x.Body || prev == x.Else) && fn([]ast.Expr{x.Cond}, prev == x.Body) {
-				return true
-			}
-		case *ast.CaseClause:
-			if st, ok := prev.(ast.Stmt); ok && slices.Contains(x.Body, st) && pi.taglessSwitch(x) != nil && fn(x.List, true) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // returned returns what a return statement of a function with this signature gives result idx: an

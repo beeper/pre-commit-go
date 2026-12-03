@@ -61,7 +61,7 @@ func runMSS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 		if len(classifiers) > 0 && !pi.calls(fd.Body, 2, usesClassifier) {
 			hint = fmt.Sprintf(" (this package has %s to tell its errors apart)", strings.Join(classifierNames(classifiers), ", "))
 		}
-		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
+		ef.returnedErrors(fd, idx, func(ret ast.Node, o errOrigin) {
 			switch o.kind {
 			case errConstructed:
 				if !o.hasCallee() {
@@ -86,7 +86,7 @@ func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
 	info := pass.TypesInfo
 	var innerOrigin errOrigin
 	if c.inner != nil {
-		innerOrigin = ef.classify(infoFor(pass).enclosingFunc(c.root), c.inner, c.root.Pos(), 1)
+		innerOrigin = ef.classify(ef.pi.frame(ef.pi.enclosingFunc(c.root), 1), c.inner)
 	}
 
 	// MSS002

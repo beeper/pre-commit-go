@@ -18,15 +18,17 @@ var (
 	ErrBannedTagged = bridgev2.WrapRespErr(errors.New("banned"), mautrix.MForbidden.WithLoginErrorKind(mautrix.LoginErrorKindUserInput))
 	ErrChallenge    = bridgev2.RespError{ErrCode: "FI.MAU.EX.CHALLENGE", Err: "Challenge required", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
 	ErrUpstream     = bridgev2.RespError{ErrCode: "FI.MAU.EX.UPSTREAM", Err: "Server error", StatusCode: http.StatusInternalServerError}
-	ErrMapped       = bridgev2.RespError{ErrCode: "FI.MAU.EX.MAPPED", Err: "Mapped", StatusCode: http.StatusBadRequest}       // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrMixed        = bridgev2.RespError{ErrCode: "FI.MAU.EX.MIXED", Err: "Mixed", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrPassedOn     = bridgev2.RespError{ErrCode: "FI.MAU.EX.PASSED_ON", Err: "Passed on", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrParam        = bridgev2.RespError{ErrCode: "FI.MAU.EX.PARAM", Err: "Param", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrSwitched     = bridgev2.RespError{ErrCode: "FI.MAU.EX.SWITCHED", Err: "Switched", StatusCode: http.StatusBadRequest}   // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrTuple        = bridgev2.RespError{ErrCode: "FI.MAU.EX.TUPLE", Err: "Tuple", StatusCode: http.StatusBadRequest}         // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrDefault      = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error"))                                      // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrRejected     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REJECTED", Err: "Rejected", StatusCode: http.StatusBadRequest}   // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
-	ErrSelfTagged   = bridgev2.RespError{ErrCode: "FI.MAU.EX.SELF_TAGGED", Err: "Self tagged", StatusCode: http.StatusBadRequest}
+	ErrMapped       = bridgev2.RespError{ErrCode: "FI.MAU.EX.MAPPED", Err: "Mapped", StatusCode: http.StatusBadRequest}           // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrMixed        = bridgev2.RespError{ErrCode: "FI.MAU.EX.MIXED", Err: "Mixed", StatusCode: http.StatusBadRequest}             // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrPassedOn     = bridgev2.RespError{ErrCode: "FI.MAU.EX.PASSED_ON", Err: "Passed on", StatusCode: http.StatusBadRequest}     // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrParam        = bridgev2.RespError{ErrCode: "FI.MAU.EX.PARAM", Err: "Param", StatusCode: http.StatusBadRequest}             // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrSwitched     = bridgev2.RespError{ErrCode: "FI.MAU.EX.SWITCHED", Err: "Switched", StatusCode: http.StatusBadRequest}       // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrTuple        = bridgev2.RespError{ErrCode: "FI.MAU.EX.TUPLE", Err: "Tuple", StatusCode: http.StatusBadRequest}             // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrDefault      = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error"))                                          // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrRejected     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REJECTED", Err: "Rejected", StatusCode: http.StatusBadRequest}       // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrSelfTagged   = bridgev2.RespError{ErrCode: "FI.MAU.EX.SELF_TAGGED", Err: "Self tagged", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method SubmitUserInput at connector.go:\d+ has no LoginErrorKind`
+	ErrTaggedLater  = bridgev2.RespError{ErrCode: "FI.MAU.EX.TAGGED_LATER", Err: "Tagged later", StatusCode: http.StatusBadRequest}
+	ErrOverwritten  = bridgev2.RespError{ErrCode: "FI.MAU.EX.OVERWRITTEN", Err: "Overwritten", StatusCode: http.StatusBadRequest}
 	ErrReplaced     = bridgev2.RespError{ErrCode: "FI.MAU.EX.REPLACED", Err: "Replaced by the deferred mapper", StatusCode: http.StatusBadRequest}
 	ErrDeferMapped  = bridgev2.RespError{ErrCode: "FI.MAU.EX.DEFER_MAPPED", Err: "Deferred mapper", StatusCode: http.StatusBadRequest}              // want `LP012: RespError returned from login method Start at connector.go:\d+ has no LoginErrorKind`
 	ErrKeptByDefer  = bridgev2.RespError{ErrCode: "FI.MAU.EX.KEPT_BY_DEFER", Err: "Kept by the deferred mapper", StatusCode: http.StatusBadRequest} // want `LP012: RespError returned from login method Start at connector.go:\d+ has no LoginErrorKind`
@@ -115,6 +117,14 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		if input["kind"] != "" {
 			re = re.WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
 		}
+		return nil, re
+	case "tagged later":
+		re := ErrTaggedLater
+		re = re.WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
+		return nil, re
+	case "overwritten":
+		re := ErrOverwritten
+		re = ErrBadCode
 		return nil, re
 	case "tuple":
 		return p.next(ctx)

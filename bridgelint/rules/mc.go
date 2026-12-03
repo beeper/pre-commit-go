@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/cfg"
 )
 
 var MCAnalyzer = &analysis.Analyzer{
@@ -86,7 +85,18 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	info := pass.TypesInfo
 	isAvatar := func(e ast.Expr) bool { return isNamed(info.TypeOf(e), pathBridgev2, "Avatar") }
 	targets := literalTargets(infoFor(pass), body)
-	hashAssigned := map[string]bool{}
+	var hashAssigns []*ast.SelectorExpr
+	// hashSet reports whether a Hash is assigned to the avatar in target after it's built.
+	hashSet := func(lit *ast.CompositeLit, target string) bool {
+		ff := infoFor(pass).flow(body)
+		at, ok := ff.pointOf(lit)
+		return ok && ff.after(at, func(n ast.Node) flowStep {
+			if slices.ContainsFunc(hashAssigns, func(sel *ast.SelectorExpr) bool { return containsNode(n, sel) && types.ExprString(sel.X) == target }) {
+				return flowFound
+			}
+			return flowNext
+		})
+	}
 	type built struct {
 		lit     *ast.CompositeLit
 		hasHash bool
@@ -106,7 +116,7 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 				}
 				switch sel.Sel.Name {
 				case "Hash":
-					hashAssigned[types.ExprString(sel.X)] = true
+					hashAssigns = append(hashAssigns, sel)
 				case "MXC":
 					if len(x.Lhs) == len(x.Rhs) && isStringConst(info, x.Rhs[i]) {
 						continue
@@ -136,13 +146,13 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	})
 	const msg = "avatar has an MXC but no Hash; bridgev2 skips the update when the hash is unchanged, so later avatar changes never reach Matrix. Set Hash, e.g. sha256 of the remote avatar ID or URL"
 	for _, kv := range noHash {
-		var target string
+		set := false
 		for lit, t := range targets {
 			if v, ok := litField(lit, "MXC"); ok && v == kv {
-				target = types.ExprString(t)
+				set = hashSet(lit, types.ExprString(t))
 			}
 		}
-		if target != "" && hashAssigned[target] {
+		if set {
 			continue
 		}
 		report(pass, kv, MC001, msg)
@@ -151,7 +161,7 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 		target := types.ExprString(sel.X)
 		b, ok := litFor[target]
 		// Only avatars built in this function: one passed in or returned by a helper may already have a hash.
-		if !ok || b.hasHash || hashAssigned[target] {
+		if !ok || b.hasHash || hashSet(b.lit, target) {
 			continue
 		}
 		report(pass, sel, MC001, msg)
@@ -252,7 +262,6 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	if len(sources) == 0 {
 		return
 	}
-	var g *cfg.CFG
 	for _, src := range sources {
 		if src.obj != nil && !hasURL[src.obj] {
 			continue
@@ -260,10 +269,7 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 		if src.obj == nil && !anonymousContentDropsInfo(pass, body, src.lit) {
 			continue
 		}
-		if g == nil {
-			g = cfg.New(body, func(*ast.CallExpr) bool { return true })
-		}
-		if src.obj != nil && infoReachable(pass, g, src.node, src.obj) {
+		if src.obj != nil && infoReachable(pass, infoFor(pass).flow(body), src.node, src.obj) {
 			continue
 		}
 		report(pass, src.node, MC003, "image, video or audio content without Info on any path; clients need info.mimetype (and w/h for images and video) to render it and name cached files")
@@ -310,7 +316,7 @@ func anonymousContentDropsInfo(pass *analysis.Pass, body *ast.BlockStmt, lit *as
 
 // infoReachable reports whether any statement reachable from src sets obj's Info, hands obj (or its
 // Info) to a call, or replaces obj.
-func infoReachable(pass *analysis.Pass, g *cfg.CFG, src ast.Node, obj types.Object) bool {
+func infoReachable(pass *analysis.Pass, ff *funcFlow, src ast.Node, obj types.Object) bool {
 	info := pass.TypesInfo
 	isObj := func(e ast.Expr) bool {
 		e = unparen(e)
@@ -358,32 +364,16 @@ func infoReachable(pass *analysis.Pass, g *cfg.CFG, src ast.Node, obj types.Obje
 		})
 		return found
 	}
-	var start *cfg.Block
-	startIdx := -1
-	for _, b := range g.Blocks {
-		for i, n := range b.Nodes {
-			if n.Pos() <= src.Pos() && src.End() <= n.End() {
-				start, startIdx = b, i
-			}
-		}
-		if start != nil {
-			break
-		}
-	}
-	if start == nil {
+	at, ok := ff.pointOf(src)
+	if !ok {
 		return true
 	}
-	for _, n := range start.Nodes[startIdx:] {
+	return sets(at.block.Nodes[at.index]) || ff.after(at, func(n ast.Node) flowStep {
 		if sets(n) {
-			return true
+			return flowFound
 		}
-	}
-	for b := range blocksAfter(start) {
-		if b != start && slices.ContainsFunc(b.Nodes, sets) {
-			return true
-		}
-	}
-	return false
+		return flowNext
+	})
 }
 
 // checkGIFCapability implements MC002: Beeper clients only enable their GIF picker when the room features

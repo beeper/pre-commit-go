@@ -328,7 +328,7 @@ func runLP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 		if idx < 0 {
 			continue
 		}
-		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
+		ef.returnedErrors(fd, idx, func(ret ast.Node, o errOrigin) {
 			if o.kind == errRaw || o.kind == errConstructed && (o.hasCallee() || isFlowRejection(pass, pi, fd, ret)) {
 				report(pass, ret, LP001, fmt.Sprintf("%s returns %s, which reaches clients as a bare 500 M_UNKNOWN; return a bridgev2.RespError with a matching status (or wrap with bridgev2.WrapRespErr)", fd.Name.Name, describeOrigin(pass.Fset, o)))
 			}
@@ -473,7 +473,7 @@ func isPassthroughStatus(pass *analysis.Pass, e ast.Expr) bool {
 // isFlowRejection reports whether ret is how CreateLogin rejects a flow ID it doesn't know: it's directly
 // in the default clause of a switch on the flow ID, or directly in the body or else branch of an if whose
 // condition uses it. The flow ID comes straight from the client, so that error should be a 4xx.
-func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret *ast.ReturnStmt) bool {
+func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret ast.Node) bool {
 	if fd.Name.Name != "CreateLogin" || pi.scopes[fd]&ScopeLogin == 0 {
 		return false
 	}
@@ -486,15 +486,17 @@ func isFlowRejection(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl, ret *as
 		return false
 	}
 	usesFlowID := func(e ast.Node) bool { return usesObj(pass.TypesInfo, e, flowID) }
-	switch parent := pi.parents[ret].(type) {
-	case *ast.CaseClause:
-		sw, ok := pi.parents[pi.parents[parent]].(*ast.SwitchStmt)
-		return ok && parent.List == nil && sw.Tag != nil && usesFlowID(sw.Tag)
-	case *ast.BlockStmt:
-		ifs, ok := pi.parents[parent].(*ast.IfStmt)
-		return ok && usesFlowID(ifs.Cond)
-	}
-	return false
+	rejects := false
+	pi.branches(ret, func(br branch) bool {
+		switch x := br.stmt.(type) {
+		case *ast.SwitchStmt:
+			rejects = br.direct && br.clause.List == nil && x.Tag != nil && usesFlowID(x.Tag)
+		case *ast.IfStmt:
+			rejects = br.direct && usesFlowID(x.Cond)
+		}
+		return true
+	})
+	return rejects
 }
 
 // checkDuplicateValidation implements LP008.

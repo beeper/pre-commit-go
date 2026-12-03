@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -211,38 +212,38 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 	if setsGetBody(info, fd) {
 		return
 	}
+	// The request is re-sent when a Do can run again without it being built again in between.
+	ff := infoFor(pass).flow(fd)
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
-		var loopBody *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			loopBody = x.Body
-		case *ast.RangeStmt:
-			loopBody = x.Body
-		default:
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
 			return true
 		}
-		ast.Inspect(loopBody, func(m ast.Node) bool {
-			call, ok := m.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			obj := calleeObj(info, call)
-			if obj == nil || obj.Name() != "Do" || len(call.Args) != 1 {
-				return true
-			}
-			id, ok := unparen(call.Args[0]).(*ast.Ident)
-			if !ok {
-				return true
-			}
-			v := info.ObjectOf(id)
-			def, ok := bodyReqs[v]
-			if !ok || containsNode(loopBody, def) {
-				return true
-			}
-			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		if obj := calleeObj(info, call); obj == nil || obj.Name() != "Do" {
 			return true
+		}
+		id := identOf(call.Args[0])
+		if id == nil || bodyReqs[info.ObjectOf(id)] == nil {
+			return true
+		}
+		at, ok := ff.pointOf(call)
+		if !ok {
+			return true
+		}
+		req, send := map[types.Object]bool{info.ObjectOf(id): true}, at.block.Nodes[at.index]
+		again := ff.after(at, func(n ast.Node) flowStep {
+			switch {
+			case ff.assigns(n, req):
+				return flowStop
+			case n == send:
+				return flowFound
+			}
+			return flowNext
 		})
-		return false
+		if again {
+			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		}
+		return true
 	})
 }
 
@@ -294,35 +295,39 @@ func checkExits(pass *analysis.Pass, pi *pkgInfo, f *ast.File) {
 
 // checkCursorBeforeHandled implements GR008.
 func checkCursorBeforeHandled(pass *analysis.Pass, fd *ast.FuncDecl) {
-	var queueLoopEnd token.Pos
+	var loops []ast.Stmt
 	inspectFunc(fd.Body, func(n ast.Node) bool {
-		var body *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			body = x.Body
-		case *ast.RangeStmt:
-			body = x.Body
-		default:
-			return true
-		}
-		found := false
-		ast.Inspect(body, func(m ast.Node) bool {
-			if call, ok := m.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent") {
-				found = true
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			queues := anyNode(n, func(m ast.Node) bool {
+				call, ok := m.(*ast.CallExpr)
+				return ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent")
+			})
+			if queues {
+				loops = append(loops, n.(ast.Stmt))
 			}
-			return !found
-		})
-		if found && n.End() > queueLoopEnd {
-			queueLoopEnd = n.End()
 		}
 		return true
 	})
-	if queueLoopEnd == token.NoPos {
+	if len(loops) == 0 {
 		return
+	}
+	ff := infoFor(pass).flow(fd)
+	// afterLoop reports whether as can run once one of the loops has finished queueing.
+	afterLoop := func(as ast.Node) bool {
+		return slices.ContainsFunc(loops, func(loop ast.Stmt) bool {
+			exit, ok := ff.loopExit(loop)
+			return ok && !containsNode(loop, as) && ff.after(exit, func(n ast.Node) flowStep {
+				if n == as {
+					return flowFound
+				}
+				return flowNext
+			})
+		})
 	}
 	inspectFunc(fd.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Pos() < queueLoopEnd {
+		if !ok || !afterLoop(as) {
 			return true
 		}
 		for _, lhs := range as.Lhs {

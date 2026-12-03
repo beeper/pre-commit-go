@@ -161,6 +161,16 @@ func mergeLaterAssignments(pass *analysis.Pass, pi *pkgInfo, sl *stateLit) {
 		id, ok := unparen(e).(*ast.Ident)
 		return ok && pass.TypesInfo.ObjectOf(id) == v
 	}
+	// A field set through the variable counts while it still holds this literal.
+	ff := pi.flow(sl.fn)
+	holdsLit := func(at ast.Node) bool {
+		p, ok := ff.pointOf(at)
+		if !ok {
+			return true
+		}
+		defs, _ := ff.reaching(v, p)
+		return slices.ContainsFunc(defs, func(d flowDef) bool { return containsNode(d.node, sl.lit) })
+	}
 	inspectFunc(funcBody(sl.fn), func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.UnaryExpr:
@@ -173,7 +183,7 @@ func mergeLaterAssignments(pass *analysis.Pass, pi *pkgInfo, sl *stateLit) {
 			}
 		}
 		as, ok := n.(*ast.AssignStmt)
-		if !ok {
+		if !ok || !holdsLit(as) {
 			return true
 		}
 		for i, lhs := range as.Lhs {
@@ -279,9 +289,9 @@ func isNilCheck(info *types.Info, cond ast.Expr) bool {
 }
 
 // comparesRawError reports whether cond is `err <op> ...` on an error returned unchanged by a network call.
-func comparesRawError(pass *analysis.Pass, ef *errFlow, sl *stateLit, cond ast.Expr, op token.Token, at token.Pos) bool {
+func comparesRawError(pass *analysis.Pass, ef *errFlow, sl *stateLit, cond ast.Expr, op token.Token) bool {
 	be, ok := unparen(cond).(*ast.BinaryExpr)
-	return ok && be.Op == op && isErrorInterface(pass.TypesInfo.TypeOf(be.X)) && ef.classify(sl.fn, be.X, at, 0).kind == errRaw
+	return ok && be.Op == op && isErrorInterface(pass.TypesInfo.TypeOf(be.X)) && ef.classify(ef.pi.frame(sl.fn, 0), be.X).kind == errRaw
 }
 
 func describeState(sl *stateLit) string {
@@ -327,32 +337,20 @@ func isEmptyString(info *types.Info, e ast.Expr) bool {
 }
 
 // authGuarded reports whether n is only reached when the code has established that the session was
-// rejected: it's in the branch of an if, or the case of a tagless switch, whose condition implies it.
+// rejected: every way there takes a branch where a status is 401 or 403, or where errors.Is or errors.As
+// matched one of the configured auth_errors, so `code != 401` guards what follows its else.
 func authGuarded(pass *analysis.Pass, pi *pkgInfo, cfg *Config, n ast.Node) bool {
-	return n != nil && pi.guarded(n, func(conds []ast.Expr, holds bool) bool {
-		return len(conds) > 0 && !slices.ContainsFunc(conds, func(e ast.Expr) bool { return !condImpliesAuth(pass, cfg, e, holds) })
-	})
-}
-
-// condImpliesAuth reports whether cond evaluating to want means the session was rejected, so that
-// `code != 401` and `!errors.Is(err, ErrAuth)` guard their else branch rather than their body.
-func condImpliesAuth(pass *analysis.Pass, cfg *Config, cond ast.Expr, want bool) bool {
-	switch x := unparen(cond).(type) {
-	case *ast.UnaryExpr:
-		return x.Op == token.NOT && condImpliesAuth(pass, cfg, x.X, !want)
-	case *ast.BinaryExpr:
-		switch {
-		case x.Op == token.LAND && want, x.Op == token.LOR && !want:
-			return condImpliesAuth(pass, cfg, x.X, want) || condImpliesAuth(pass, cfg, x.Y, want)
-		case x.Op == token.LOR && want, x.Op == token.LAND && !want:
-			return condImpliesAuth(pass, cfg, x.X, want) && condImpliesAuth(pass, cfg, x.Y, want)
-		case x.Op == token.EQL, x.Op == token.NEQ:
-			return (x.Op == token.EQL) == want && (isAuthStatus(pass.TypesInfo, x.X) || isAuthStatus(pass.TypesInfo, x.Y))
-		}
-	case *ast.CallExpr:
-		return want && isAuthErrorCheck(pass, cfg, x)
+	if n == nil {
+		return false
 	}
-	return false
+	ff := pi.flow(pi.enclosingFunc(n))
+	return ff != nil && ff.holds(n, func(cond ast.Node, want bool) bool {
+		if be, ok := cond.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
+			return (be.Op == token.EQL) == want && (isAuthStatus(pass.TypesInfo, be.X) || isAuthStatus(pass.TypesInfo, be.Y))
+		}
+		call, ok := cond.(*ast.CallExpr)
+		return ok && want && isAuthErrorCheck(pass, cfg, call)
+	})
 }
 
 // condChecksAuth reports whether cond tests for a rejected session either way: a comparison against
@@ -416,41 +414,35 @@ func nodeText(pass *analysis.Pass, n ast.Node) string {
 // isCatchAllAuth reports BAD_CREDENTIALS in a default/else branch, or for any error from a connect call:
 // directly under `if err != nil`, or in the else of `if err == nil`.
 func isCatchAllAuth(pass *analysis.Pass, pi *pkgInfo, ef *errFlow, cfg *Config, sl *stateLit) bool {
-	var child ast.Node = sl.lit
-	for p := pi.parents[sl.lit]; p != nil; child, p = p, pi.parents[p] {
-		switch x := p.(type) {
-		case *ast.FuncDecl, *ast.FuncLit:
-			return false
-		case *ast.CaseClause:
-			if x.List != nil {
-				return false
-			}
-			sw, ok := pi.parents[pi.parents[x]].(*ast.SwitchStmt)
-			if !ok {
-				return false
-			}
-			return anyNode(sw.Body, func(n ast.Node) bool {
+	info := pass.TypesInfo
+	catchAll := false
+	pi.branches(sl.lit, func(br branch) bool {
+		switch x := br.stmt.(type) {
+		case *ast.SwitchStmt:
+			catchAll = br.clause.List == nil && anyNode(x.Body, func(n ast.Node) bool {
 				cc, ok := n.(*ast.CaseClause)
 				return ok && slices.ContainsFunc(cc.List, func(e ast.Expr) bool {
-					return isErrorType(pass.TypesInfo.TypeOf(e)) || isErrorsIsCall(pass.TypesInfo, e)
+					return isErrorType(info.TypeOf(e)) || isErrorsIsCall(info, e)
 				})
 			})
 		case *ast.IfStmt:
-			if x.Else == child {
-				if _, isBlock := x.Else.(*ast.BlockStmt); !isBlock {
-					return false
-				}
-				if isNilCheck(pass.TypesInfo, x.Cond) {
-					return comparesRawError(pass, ef, sl, x.Cond, token.EQL, x.Else.Pos())
-				}
-				return condUsesError(pass.TypesInfo, x.Cond) && !condChecksAuth(pass, cfg, x.Cond)
+			_, elseBlock := x.Else.(*ast.BlockStmt)
+			switch {
+			case !br.inElse:
+				catchAll = comparesRawError(pass, ef, sl, x.Cond, token.NEQ)
+			case !elseBlock:
+			case isNilCheck(info, x.Cond):
+				catchAll = comparesRawError(pass, ef, sl, x.Cond, token.EQL)
+			default:
+				catchAll = condUsesError(info, x.Cond) && !condChecksAuth(pass, cfg, x.Cond)
 			}
-			if containsNode(x.Body, sl.lit) {
-				return comparesRawError(pass, ef, sl, x.Cond, token.NEQ, x.Body.Pos())
-			}
+		case *ast.TypeSwitchStmt:
+		default:
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return catchAll
 }
 
 // checkDisconnectEvents implements BS009.

@@ -1,16 +1,15 @@
 package rules
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
-	"sort"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/cfg"
 	"golang.org/x/tools/go/types/typeutil"
 )
 
@@ -94,6 +93,7 @@ type startFlow struct {
 	net        *netReach
 	remote     map[string]bool
 	local      map[string]bool
+	fo         *follower
 	summaries  map[*types.Func]*stepSummary
 	inProgress map[*types.Func]bool
 }
@@ -110,6 +110,7 @@ func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
 		net:        net,
 		remote:     map[string]bool{},
 		local:      map[string]bool{},
+		fo:         newFollower(pi),
 		summaries:  map[*types.Func]*stepSummary{},
 		inProgress: map[*types.Func]bool{},
 	}
@@ -219,13 +220,6 @@ func stepResultIndex(sig *types.Signature) int {
 	return -1
 }
 
-// netNode is a network call at a position in the control flow graph.
-type netNode struct {
-	block *cfg.Block
-	index int
-	call  *ast.CallExpr
-}
-
 func (sf *startFlow) summary(f *types.Func) *stepSummary {
 	f = f.Origin()
 	if s, ok := sf.summaries[f]; ok {
@@ -235,8 +229,7 @@ func (sf *startFlow) summary(f *types.Func) *stepSummary {
 		return &stepSummary{may: stepUnknown}
 	}
 	fd := sf.pi.decls[f]
-	sig := f.Type().(*types.Signature)
-	idx := stepResultIndex(sig)
+	idx := stepResultIndex(f.Type().(*types.Signature))
 	if fd == nil || fd.Body == nil || idx < 0 {
 		return &stepSummary{may: stepUnknown}
 	}
@@ -244,66 +237,58 @@ func (sf *startFlow) summary(f *types.Func) *stepSummary {
 	defer delete(sf.inProgress, f)
 
 	s := &stepSummary{}
-	g := cfg.New(fd.Body, func(*ast.CallExpr) bool { return true })
-	var nets []netNode
-	type retNode struct {
-		block *cfg.Block
-		index int
-		ret   *ast.ReturnStmt
-	}
-	var rets []retNode
-	for _, b := range g.Blocks {
-		if !b.Live {
-			continue
-		}
-		for i, n := range b.Nodes {
-			for _, call := range sf.netCalls(n) {
-				nets = append(nets, netNode{block: b, index: i, call: call})
-			}
-			if ret, ok := n.(*ast.ReturnStmt); ok {
-				rets = append(rets, retNode{block: b, index: i, ret: ret})
+	ff := sf.pi.flow(fd)
+	var nets []*ast.CallExpr
+	for _, b := range ff.g.Blocks {
+		for _, n := range b.Nodes {
+			if b.Live {
+				nets = append(nets, sf.netCalls(n)...)
 			}
 		}
 	}
-	reach := map[*cfg.Block]map[*cfg.Block]bool{}
-	reachable := func(from, to *cfg.Block) bool {
-		if reach[from] == nil {
-			reach[from] = blocksAfter(from)
-		}
-		return reach[from][to]
+	srcs, complete := sf.fo.results(sf.pi.frame(fd, 0), idx, nil)
+	if !complete {
+		s.may |= stepUnknown
 	}
-	sort.Slice(nets, func(i, j int) bool { return nets[i].call.Pos() < nets[j].call.Pos() })
-	sort.Slice(rets, func(i, j int) bool { return rets[i].ret.Pos() < rets[j].ret.Pos() })
-	for _, r := range rets {
-		v := sf.returnedStep(fd, sig, idx, r.ret)
+	slices.SortFunc(nets, func(a, b *ast.CallExpr) int { return cmp.Compare(a.Pos(), b.Pos()) })
+	slices.SortStableFunc(srcs, func(a, b source) int { return cmp.Compare(a.node.Pos(), b.node.Pos()) })
+	for _, src := range srcs {
+		v := sf.ofSource(fd, src)
 		s.may |= v.cls
 		s.after |= v.after
 		if v.witness != nil && betterWitness(s.witness, v.witness) {
 			w := *v.witness
 			s.witness = &w
 		}
-		var before *ast.CallExpr
-		for _, n := range nets {
-			if v.producers[n.call] {
-				continue
-			}
-			if n.block == r.block && n.index <= r.index || reachable(n.block, r.block) {
-				before = n.call
-				break
-			}
-		}
-		if before == nil {
+		i := slices.IndexFunc(nets, func(n *ast.CallExpr) bool { return !v.producers[n] && ff.precedes(n, src.node) })
+		if i < 0 {
 			continue
 		}
 		s.after |= v.cls
 		if v.cls&stepLocal != 0 && v.origin != nil {
-			if w := (&stepWitness{net: before, ret: v.origin, typ: v.typ, netFunc: f}); betterWitness(s.witness, w) {
+			if w := (&stepWitness{net: nets[i], ret: v.origin, typ: v.typ, netFunc: f}); betterWitness(s.witness, w) {
 				s.witness = w
 			}
 		}
 	}
 	sf.summaries[f] = s
 	return s
+}
+
+// ofSource returns the steps one of the places a step comes from can be.
+func (sf *startFlow) ofSource(fd *ast.FuncDecl, s source) stepValue {
+	if s.zero {
+		return stepValue{}
+	}
+	done, ok := sf.fo.once(s)
+	if !ok || s.unknown || s.wild {
+		return stepValue{cls: stepUnknown}
+	}
+	defer done()
+	if s.call != nil {
+		return sf.callStep(fd, s.call, s.idx)
+	}
+	return sf.exprStep(fd, s.expr)
 }
 
 // betterWitness reports whether w makes a clearer report than old: a path in the method itself over one
@@ -318,25 +303,12 @@ func betterWitness(old, w *stepWitness) bool {
 	return old.typ == "complete" && w.typ != "complete"
 }
 
-// returnedStep follows the step a return statement returns.
-func (sf *startFlow) returnedStep(fd *ast.FuncDecl, sig *types.Signature, idx int, ret *ast.ReturnStmt) stepValue {
-	switch value, call := returned(ret, sig, idx); {
-	case value != nil:
-		return sf.exprStep(fd, value, map[types.Object]bool{})
-	case call != nil:
-		return sf.callStep(fd, call, idx)
-	case len(ret.Results) == 0 && sig.Results().At(idx).Name() != "":
-		return sf.varStep(fd, sig.Results().At(idx), map[types.Object]bool{})
-	}
-	return stepValue{cls: stepUnknown}
-}
-
-func (sf *startFlow) exprStep(fd *ast.FuncDecl, e ast.Expr, visiting map[types.Object]bool) stepValue {
+func (sf *startFlow) exprStep(fd *ast.FuncDecl, e ast.Expr) stepValue {
 	e = unparen(e)
 	switch x := e.(type) {
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
-			return sf.exprStep(fd, x.X, visiting)
+			return sf.exprStep(fd, x.X)
 		}
 	case *ast.CompositeLit:
 		if isNamed(sf.info.TypeOf(x), pathBridgev2, "LoginStep") {
@@ -352,11 +324,11 @@ func (sf *startFlow) exprStep(fd *ast.FuncDecl, e ast.Expr, visiting map[types.O
 			return stepValue{}
 		}
 		if obj, ok := sf.info.Uses[x].(*types.Var); ok {
-			return sf.varStep(fd, obj, visiting)
+			return sf.varStep(fd, obj, x)
 		}
 	case *ast.SelectorExpr:
 		if obj, ok := sf.info.Uses[x.Sel].(*types.Var); ok && !obj.IsField() {
-			return sf.varStep(fd, obj, visiting)
+			return sf.varStep(fd, obj, x)
 		}
 	}
 	return stepValue{cls: stepUnknown}
@@ -415,75 +387,44 @@ func (sf *startFlow) firstLocal(f *types.Func) (ast.Node, string) {
 	if fd == nil {
 		return nil, ""
 	}
-	sig := f.Type().(*types.Signature)
-	idx := stepResultIndex(sig)
-	var origin ast.Node
-	var typ string
-	inspectFunc(fd.Body, func(n ast.Node) bool {
-		if origin != nil {
-			return false
+	srcs, _ := sf.fo.results(sf.pi.frame(fd, 0), stepResultIndex(f.Type().(*types.Signature)), nil)
+	for _, s := range srcs {
+		if v := sf.ofSource(fd, s); v.origin != nil {
+			return v.origin, v.typ
 		}
-		if ret, ok := n.(*ast.ReturnStmt); ok {
-			if v := sf.returnedStep(fd, sig, idx, ret); v.origin != nil {
-				origin, typ = v.origin, v.typ
-			}
-		}
-		return true
-	})
-	return origin, typ
+	}
+	return nil, ""
 }
 
-// varStep follows every value assigned to a variable. Parameters, captured variables, variables whose
-// address is taken and fields are unknown.
-func (sf *startFlow) varStep(fd *ast.FuncDecl, obj *types.Var, visiting map[types.Object]bool) stepValue {
-	if visiting[obj] {
-		return stepValue{}
-	}
-	visiting[obj] = true
-	defer delete(visiting, obj)
-	if obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope() {
-		if pv := sf.pi.pkgVar(obj); pv.init != nil && !pv.changed {
-			return sf.exprStep(nil, pv.init, visiting)
+// varStep follows the values a variable can hold where it's used. Parameters, captured variables,
+// variables whose address is taken and fields are unknown.
+func (sf *startFlow) varStep(fd *ast.FuncDecl, obj *types.Var, use ast.Node) stepValue {
+	if isPkgVar(obj) {
+		if pv := sf.pi.pkgVar(obj); pv.init != nil && !pv.changed && obj.Pkg() == sf.pass.Pkg {
+			return sf.exprStep(nil, pv.init)
 		}
 		return stepValue{cls: stepUnknown}
 	}
 	if fd == nil || obj.Pos() < fd.Pos() || obj.Pos() >= fd.End() {
 		return stepValue{cls: stepUnknown}
 	}
-	sig := sf.info.Defs[fd.Name].(*types.Func).Type().(*types.Signature)
-	for i := 0; i < sig.Params().Len(); i++ {
-		if sig.Params().At(i) == obj {
-			return stepValue{cls: stepUnknown}
-		}
-	}
-	use := scanVar(sf.info, fd.Body, obj)
-	unknown := use.addressed || use.ranged
-	var v stepValue
-	for _, a := range use.assigns {
-		switch value, call := a.value(); {
-		case a.inLit, !a.plain:
-			unknown = true
-		case value != nil:
-			v.add(sf.exprStep(fd, value, visiting))
-		case call != nil:
-			v.add(sf.callStep(fd, call, a.idx))
-		case len(a.rhs) > 0:
-			unknown = true
-		}
-	}
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+	srcs, unknown := sf.fo.held(sf.pi.frame(fd, 0), obj, use, nil)
+	// A step's type can also change through the variable, which no assignment to it shows.
+	unknown = unknown || anyNode(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.AssignStmt:
-			if slices.ContainsFunc(x.Lhs, func(l ast.Expr) bool { return sf.setsType(l, obj) }) {
-				unknown = true
-			}
+			return slices.ContainsFunc(x.Lhs, func(l ast.Expr) bool { return sf.setsType(l, obj) })
 		case *ast.UnaryExpr:
-			if x.Op == token.AND && sf.setsType(x.X, obj) {
-				unknown = true
-			}
+			return x.Op == token.AND && sf.setsType(x.X, obj)
 		}
-		return !unknown
+		return false
 	})
+	var v stepValue
+	for _, s := range srcs {
+		step := sf.ofSource(fd, s)
+		unknown = unknown || s.unknown || s.wild
+		v.add(step)
+	}
 	if unknown {
 		return stepValue{cls: stepUnknown, producers: v.producers}
 	}
