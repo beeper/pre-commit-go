@@ -60,9 +60,10 @@ func (pi *pkgInfo) flow(fn ast.Node) *funcFlow {
 	if body == nil {
 		return nil
 	}
-	if ff, ok := pi.flows.Load(body); ok {
-		return ff.(*funcFlow)
-	}
+	return loadOrBuild(&pi.flows, body, func() *funcFlow { return pi.buildFlow(body) })
+}
+
+func (pi *pkgInfo) buildFlow(body *ast.BlockStmt) *funcFlow {
 	ff := &funcFlow{pi: pi, info: pi.pass.TypesInfo, body: body, preds: map[*cfg.Block][]*cfg.Block{}, rangeVars: map[ast.Node]bool{}, uses: map[types.Object]*flowUse{}}
 	ff.g = cfg.New(body, func(call *ast.CallExpr) bool {
 		id := identOf(call.Fun)
@@ -92,8 +93,7 @@ func (pi *pkgInfo) flow(fn ast.Node) *funcFlow {
 		a, b := ff.spans[i], ff.spans[j]
 		return a.pos < b.pos || a.pos == b.pos && a.end > b.end
 	})
-	actual, _ := pi.flows.LoadOrStore(body, ff)
-	return actual.(*funcFlow)
+	return ff
 }
 
 func (ff *funcFlow) entry() point {
@@ -196,6 +196,24 @@ func (ff *funcFlow) reaching(v types.Object, at point) (defs []flowDef, entry bo
 	}
 	walk(at.block, at.index)
 	return defs, entry
+}
+
+// reachingAt is reaching for the node of the graph that n is part of, and ok is unset when there's none.
+func (ff *funcFlow) reachingAt(v types.Object, n ast.Node) (defs []flowDef, entry, ok bool) {
+	at, ok := ff.pointOf(n)
+	if !ok {
+		return nil, false, false
+	}
+	defs, entry = ff.reaching(v, at)
+	return defs, entry, true
+}
+
+// sameValue reports whether v holds the same value at a and b: the same assignments reach both.
+func (ff *funcFlow) sameValue(v types.Object, a, b ast.Node) bool {
+	da, ea, oka := ff.reachingAt(v, a)
+	db, eb, okb := ff.reachingAt(v, b)
+	sameNode := func(d flowDef) func(flowDef) bool { return func(o flowDef) bool { return o.node == d.node } }
+	return oka && okb && ea == eb && len(da) == len(db) && !slices.ContainsFunc(da, func(d flowDef) bool { return !slices.ContainsFunc(db, sameNode(d)) })
 }
 
 // assigns reports whether the node n of the graph gives one of vars a new value.

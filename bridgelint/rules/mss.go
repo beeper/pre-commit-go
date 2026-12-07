@@ -6,7 +6,6 @@ import (
 	"go/types"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -85,14 +84,14 @@ func runMSS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
 	info := pass.TypesInfo
 	var innerOrigin errOrigin
-	if c.inner != nil {
-		innerOrigin = ef.classify(ef.pi.frame(ef.pi.enclosingFunc(c.root), 1), c.inner)
+	if c.err != nil {
+		innerOrigin = ef.classify(ef.pi.frame(ef.pi.enclosingFunc(c.root), 1), c.err)
 	}
 
 	// MSS002
-	if c.known && !c.hasStatus() {
-		if reason, ok := c.reason(info); ok && permanentReasons[reason] {
-			report(pass, c.node(), MSS002, fmt.Sprintf("status has ErrorReason %s but no WithStatus(event.MessageStatusFail), so clients offer a retry that can't work", reason))
+	if _, hasStatus := c.arg("WithStatus", "Status"); c.known && !hasStatus {
+		if reason, ok := c.reason(); ok && permanentReasons[reason] {
+			report(pass, c.node, MSS002, fmt.Sprintf("status has ErrorReason %s but no WithStatus(event.MessageStatusFail), so clients offer a retry that can't work", reason))
 		}
 	}
 
@@ -100,36 +99,27 @@ func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
 	if c.has("WithErrorAsMessage") {
 		switch {
 		case innerOrigin.kind == errRaw:
-			report(pass, c.node(), MSS003, fmt.Sprintf("WithErrorAsMessage shows the %s to users; write a fixed human message with WithMessage", describeOrigin(pass.Fset, innerOrigin)))
+			report(pass, c.node, MSS003, fmt.Sprintf("WithErrorAsMessage shows the %s to users; write a fixed human message with WithMessage", describeOrigin(pass.Fset, innerOrigin)))
 		case innerOrigin.formatsErr:
-			report(pass, c.node(), MSS003, "WithErrorAsMessage shows an error that formats another error or a status code; write a fixed human message with WithMessage")
+			report(pass, c.node, MSS003, "WithErrorAsMessage shows an error that formats another error or a status code; write a fixed human message with WithMessage")
 		case innerOrigin.kind == errJoin:
-			report(pass, c.node(), MSS003, "WithErrorAsMessage shows an errors.Join result to users")
+			report(pass, c.node, MSS003, "WithErrorAsMessage shows an errors.Join result to users")
 		}
 	}
-	if m, ok := c.message(); ok && exprShowsError(pass, m) {
+	if m, ok := c.arg("WithMessage", "Message"); ok && exprShowsError(pass, m) {
 		report(pass, m, MSS003, "status message is built from raw error text; use a fixed human string and keep the error as InternalError")
 	}
 
 	// MSS004 (partial): certain=true on a timeout
-	if certain, ok := c.certain(info); ok && certain && c.inner != nil && mentionsTimeout(info, c.inner) {
-		report(pass, c.node(), MSS004, "WithIsCertain(true) on a timeout; the message may have been sent, so certainty should be false")
+	if certain, ok := c.certain(info); ok && certain && c.err != nil && mentionsTimeout(info, c.err) {
+		report(pass, c.node, MSS004, "WithIsCertain(true) on a timeout; the message may have been sent, so certainty should be false")
 	}
 
 	// MSS005: WrapErrorInStatus defaults ErrorReason to GenericError, so only literals can leave it empty.
-	if _, isLit := c.root.(*ast.CompositeLit); isLit {
-		checkMissingReason(pass, c)
-	}
-}
-
-func checkMissingReason(pass *analysis.Pass, c *statusChain) {
-	info := pass.TypesInfo
-	if _, hasMsg := c.message(); hasMsg {
-		if _, hasCertain := c.certain(info); hasCertain || c.has("WithIsCertain") {
-			if _, hasReason := c.reason(info); !hasReason {
-				report(pass, c.node(), MSS005, "status sets a message and certainty but no ErrorReason; reasons drive checkpoints and analytics")
-			}
-		}
+	_, hasMsg := c.arg("WithMessage", "Message")
+	_, hasCertain := c.certain(info)
+	if _, hasReason := c.reason(); c.lit != nil && hasMsg && (hasCertain || c.has("WithIsCertain")) && !hasReason {
+		report(pass, c.node, MSS005, "status sets a message and certainty but no ErrorReason; reasons drive checkpoints and analytics")
 	}
 }
 
@@ -141,7 +131,7 @@ func exprShowsError(pass *analysis.Pass, e ast.Expr) bool {
 		if !ok {
 			return false
 		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 0 && isErrorType(info.TypeOf(sel.X)) && !isLocalErrorType(pass, info.TypeOf(sel.X)) {
+		if err := errorText(info, call); err != nil && !isLocalErrorType(pass, info.TypeOf(err)) {
 			return true
 		}
 		return isPkgFunc(calleeObj(info, call), "fmt", "Sprintf", "Sprint", "Sprintln") &&
@@ -201,7 +191,7 @@ func classifierNames(m map[*types.Func]bool) []string {
 	for f := range m {
 		names = append(names, f.Name())
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -213,15 +203,8 @@ func checkBlockingSends(pass *analysis.Pass, fd *ast.FuncDecl) {
 		if !ok {
 			return true
 		}
-		if parent, ok := pi.parents[send].(*ast.CommClause); ok && parent.Comm == send {
-			if sel, ok := pi.parents[parent].(*ast.BlockStmt); ok {
-				if ss, ok := pi.parents[sel].(*ast.SelectStmt); ok && selectHasDefault(ss) {
-					return true
-				}
-			}
-			if hasReceiveCase(pi, parent) {
-				return true
-			}
+		if cc, ok := pi.parents[send].(*ast.CommClause); ok && cc.Comm == send && selectGivesWay(pi, cc) {
+			return true
 		}
 		if ch, ok := pass.TypesInfo.TypeOf(send.Chan).Underlying().(*types.Chan); ok && ch != nil {
 			report(pass, send, GR007, fmt.Sprintf("%s does a channel send that can block the portal event loop; use select with a default or ctx.Done() case", fd.Name.Name))
@@ -230,32 +213,18 @@ func checkBlockingSends(pass *analysis.Pass, fd *ast.FuncDecl) {
 	})
 }
 
-func selectHasDefault(ss *ast.SelectStmt) bool {
-	for _, s := range ss.Body.List {
-		if cc, ok := s.(*ast.CommClause); ok && cc.Comm == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// hasReceiveCase reports whether the select around cc also waits on a receive, like ctx.Done(), a timer
-// or a stop channel, so the send gives up instead of blocking forever.
-func hasReceiveCase(pi *pkgInfo, cc *ast.CommClause) bool {
+// selectGivesWay reports whether the select around the case cc has another way out: a default, or a
+// receive like ctx.Done(), a timer or a stop channel, so a send gives up instead of blocking forever.
+func selectGivesWay(pi *pkgInfo, cc *ast.CommClause) bool {
 	block, ok := pi.parents[cc].(*ast.BlockStmt)
-	if !ok {
-		return false
-	}
-	for _, s := range block.List {
+	return ok && slices.ContainsFunc(block.List, func(s ast.Stmt) bool {
 		other, ok := s.(*ast.CommClause)
-		if !ok || other == cc || other.Comm == nil {
-			continue
+		if !ok || other == cc {
+			return false
 		}
-		if _, isSend := other.Comm.(*ast.SendStmt); !isSend {
-			return true
-		}
-	}
-	return false
+		_, isSend := other.Comm.(*ast.SendStmt)
+		return !isSend
+	})
 }
 
 // isLocalErrorType reports whether t is a concrete error type declared in the package being linted, or in

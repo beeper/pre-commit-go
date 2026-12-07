@@ -61,11 +61,10 @@ func isHTTPClientCall(f *types.Func) bool {
 	if f.Pkg() == nil || !isHTTPPackage(f.Pkg()) {
 		return false
 	}
-	sig := f.Type().(*types.Signature)
-	if sig.Recv() == nil {
+	if recvType(f) == nil {
 		return f.Name() != "Do"
 	}
-	return isConcreteMethod(f) && recvTypeName(sig) == "Client"
+	return isConcreteMethod(f) && recvTypeName(f) == "Client"
 }
 
 // isHTTPPackage reports whether pkg is net/http or a fork of it, with Request and Response types that
@@ -90,22 +89,10 @@ func (ef *errFlow) libErrorType(t types.Type) *types.TypeName {
 		return nil
 	}
 	pkg := named.Obj().Pkg()
-	if notFollowed(pkg.Path()) || ef.isBridgePkg(pkg) || !ef.net.pkgReaches(pkg) {
+	if notFollowed(pkg.Path()) || isBridgePkg(pkg) || !ef.net.pkgReaches(pkg) {
 		return nil
 	}
 	return named.Obj()
-}
-
-func (ef *errFlow) isBridgePkg(pkg *types.Package) bool {
-	if pkg == ef.pi.pass.Pkg {
-		return ef.pi.isBridge
-	}
-	for _, imp := range pkg.Imports() {
-		if imp.Path() == pathBridgev2 {
-			return true
-		}
-	}
-	return false
 }
 
 // rulesOutLibType reports whether cond turning out as want means the error v isn't the library error type
@@ -138,7 +125,7 @@ func (ef *errFlow) rulesOutLibType(fr *frame, cond ast.Node, want bool, v *types
 		return false
 	}
 	srcs, _ := ef.fo.held(fr, okVar, e, nil)
-	if len(srcs) != 1 || srcs[0].idx != 1 || !ef.sameValue(fr, v, srcs[0].node, e) {
+	if ff := ef.pi.flow(fr.fn); len(srcs) != 1 || srcs[0].idx != 1 || srcs[0].node == nil || ff == nil || !ff.sameValue(v, srcs[0].node, e) {
 		return false
 	}
 	check := srcs[0].multi
@@ -154,28 +141,6 @@ func (ef *errFlow) rulesOutLibType(fr *frame, cond ast.Node, want bool, v *types
 			usedObj(ef.info, check.Args[0]) == v && isLib(ef.info.TypeOf(ie.Index))
 	}
 	return false
-}
-
-// sameValue reports whether v holds the same value at a and b: the same assignments reach both.
-func (ef *errFlow) sameValue(fr *frame, v *types.Var, a, b ast.Node) bool {
-	ff := ef.pi.flow(fr.fn)
-	if ff == nil || a == nil {
-		return false
-	}
-	nodes := func(n ast.Node) (out []ast.Node, entry, ok bool) {
-		at, ok := ff.pointOf(n)
-		if !ok {
-			return nil, false, false
-		}
-		defs, entry := ff.reaching(v, at)
-		for _, d := range defs {
-			out = append(out, d.node)
-		}
-		return out, entry, true
-	}
-	na, ea, oka := nodes(a)
-	nb, eb, okb := nodes(b)
-	return oka && okb && ea == eb && len(na) == len(nb) && !slices.ContainsFunc(na, func(n ast.Node) bool { return !slices.Contains(nb, n) })
 }
 
 // typeSwitchOn reports whether sw switches on v's type: `switch v.(type)` or `switch x := v.(type)`.

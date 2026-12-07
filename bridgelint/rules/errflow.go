@@ -177,22 +177,12 @@ func (ef *errFlow) ofResult(fr *frame, idx int, s source) errOrigin {
 	return o
 }
 
-func (ef *errFlow) ofSource(s source) errOrigin {
-	switch {
-	case s.settled, s.zero:
+func (ef *errFlow) ofSource(s source) (o errOrigin) {
+	if s.settled || s.zero {
 		return errOrigin{kind: errGood}
-	case s.unknown:
-		return errOrigin{}
 	}
-	done, ok := ef.fo.once(s)
-	if !ok {
-		return errOrigin{}
-	}
-	defer done()
-	if s.call != nil {
-		return ef.classifyCall(s.fr, s.call, s.idx)
-	}
-	return ef.classify(s.fr, s.expr)
+	ef.fo.follow(s, func(fr *frame, e ast.Expr) { o = ef.classify(fr, e) }, func(fr *frame, call *ast.CallExpr, idx int) { o = ef.classifyCall(fr, call, idx) })
+	return o
 }
 
 // worst returns the origin to report for a value that can come from several places: the worst of them,
@@ -244,11 +234,7 @@ func (ef *errFlow) settles(fr *frame, v *types.Var) flowAtom {
 // a status variable).
 func (ef *errFlow) isStatusTarget(arg ast.Expr) bool {
 	if u, ok := unparen(arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
-		t := ef.info.TypeOf(u.X)
-		if ptr, ok := t.(*types.Pointer); ok {
-			t = ptr.Elem()
-		}
-		return t != nil && (isNamed(t, pathBridgev2, "MessageStatus") || isRespErrorType(t))
+		return isStatusType(ef.info.TypeOf(u.X))
 	}
 	return ef.isStatusExpr(arg)
 }
@@ -268,7 +254,7 @@ func (ef *errFlow) classify(fr *frame, e ast.Expr) errOrigin {
 	}
 	switch x := e.(type) {
 	case *ast.Ident:
-		if x.Name == "nil" {
+		if isNilIdent(ef.info, x) {
 			return errOrigin{kind: errGood}
 		}
 		v, ok := ef.info.Uses[x].(*types.Var)
@@ -293,7 +279,7 @@ func (ef *errFlow) classify(fr *frame, e ast.Expr) errOrigin {
 
 func (ef *errFlow) classifyPkgVar(fr *frame, v *types.Var, node ast.Node) errOrigin {
 	if v.Pkg() == ef.pi.pass.Pkg {
-		init := ef.pi.pkgVar(v).init
+		init := ef.pi.initOf(v)
 		if init == nil {
 			return errOrigin{}
 		}
@@ -312,7 +298,7 @@ func (ef *errFlow) classifyPkgVar(fr *frame, v *types.Var, node ast.Node) errOri
 }
 
 func (ef *errFlow) classifyCall(fr *frame, call *ast.CallExpr, idx int) errOrigin {
-	if tv, ok := ef.info.Types[call.Fun]; ok && tv.IsType() {
+	if _, ok := conversionArg(ef.info, call); ok {
 		return errOrigin{kind: errGood}
 	}
 	callee := typeutil.Callee(ef.info, call)
@@ -399,25 +385,13 @@ func (ef *errFlow) resultOrigin(fr *frame, idx int) errOrigin {
 // taking a *Request on any client (fhttp and other net/http forks). The context comes from the request,
 // so they don't take one themselves.
 func isHTTPRoundTrip(f *types.Func) bool {
-	if f.Pkg() == nil {
-		return false
-	}
-	sig, ok := f.Type().(*types.Signature)
-	if !ok {
-		return false
-	}
-	if sig.Recv() == nil {
+	if recvType(f) == nil {
 		return isPkgFunc(f, "net/http", httpHelpers...)
 	}
-	if f.Name() != "Do" && f.Name() != "RoundTrip" {
-		return false
-	}
-	for i := 0; i < sig.Params().Len(); i++ {
-		if ptr, ok := sig.Params().At(i).Type().(*types.Pointer); ok && isHTTPStruct(ptr.Elem(), "Request") {
-			return true
-		}
-	}
-	return false
+	return (f.Name() == "Do" || f.Name() == "RoundTrip") && hasParam(f.Type().(*types.Signature), func(t types.Type) bool {
+		ptr, ok := t.(*types.Pointer)
+		return ok && isHTTPStruct(ptr.Elem(), "Request")
+	})
 }
 
 func (ef *errFlow) classifyErrorf(fr *frame, call *ast.CallExpr) errOrigin {
@@ -464,20 +438,7 @@ func isNetworkStatusField(net *netReach, info *types.Info, e ast.Expr) bool {
 	if isHTTPResponseStatus(info, e) {
 		return true
 	}
-	sel, ok := unparen(e).(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	switch sel.Sel.Name {
-	case "Status", "StatusCode", "Code":
-	default:
-		return false
-	}
-	selection, ok := info.Selections[sel]
-	if !ok || selection.Kind() != types.FieldVal {
-		return false
-	}
-	named := namedType(selection.Recv())
+	named := namedType(fieldRecv(info, e, "Status", "StatusCode", "Code"))
 	return named != nil && named.Obj().Pkg() != nil && net.pkgReaches(named.Obj().Pkg())
 }
 
@@ -586,11 +547,6 @@ func shortPos(fset *token.FileSet, n ast.Node) string {
 	return fmt.Sprintf("%s:%d", name, p.Line)
 }
 
-func takesContext(sig *types.Signature) bool {
-	for i := 0; i < sig.Params().Len(); i++ {
-		if isNamed(sig.Params().At(i).Type(), "context", "Context") {
-			return true
-		}
-	}
-	return false
+func isStatusType(t types.Type) bool {
+	return isMessageStatus(t) || isRespErrorType(t)
 }

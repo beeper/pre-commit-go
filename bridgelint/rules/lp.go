@@ -3,7 +3,6 @@ package rules
 import (
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/token"
 	"go/types"
 	"strconv"
@@ -63,20 +62,13 @@ func isRespErrorType(t types.Type) bool {
 
 // respErr is a RespError expression: a literal, a mautrix.M* variable, WrapRespErr or WrapRespErrManual,
 // with the conversions and With...() calls around it. Every rule about what a RespError sends reads it
-// from here, so they agree whichever way the value was built.
+// from here, so they agree whichever way the value was built. The root is lit, std or manual when the code
+// builds the value here, and any other expression, like a variable or a call, when it comes from somewhere
+// else.
 type respErr struct {
-	node ast.Expr
-	// root is what the value is built from. It's lit, std or manual when the code builds it here, and any
-	// other expression, like a variable or a call, when it comes from somewhere else.
-	root   ast.Expr
-	lit    *ast.CompositeLit
-	fields map[string]ast.Expr
+	chain
 	std    *types.Var
 	manual *ast.CallExpr
-	// inner is root with the method calls made directly on it, where another one can be appended.
-	inner ast.Expr
-	// methods holds the arguments of the outermost call of each With method.
-	methods map[string][]ast.Expr
 
 	code      string
 	codeKnown bool
@@ -89,39 +81,24 @@ type respErr struct {
 
 // parseRespErr reads e as a RespError expression. The nodes it's made of are recorded in seen, when given.
 func parseRespErr(info *types.Info, e ast.Expr, seen map[ast.Node]bool) *respErr {
-	c := &respErr{node: e, methods: map[string][]ast.Expr{}}
-	cur := unparen(e)
-	for {
-		if seen != nil {
-			seen[cur] = true
-		}
-		next := ast.Expr(nil)
-		switch x := cur.(type) {
+	c := &respErr{}
+	c.chain = parseChain(info, e, isRespErrorType, seen, func(ch *chain, x ast.Expr) ast.Expr {
+		switch x := x.(type) {
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
-				next = x.X
+				return x.X
 			}
 		case *ast.CallExpr:
-			sel, isSel := x.Fun.(*ast.SelectorExpr)
+			if arg, ok := conversionArg(info, x); ok {
+				ch.inner = nil
+				return arg
+			}
 			switch obj := calleeObj(info, x); {
-			case len(x.Args) == 1 && info.Types[x.Fun].IsType():
-				c.inner, next = nil, x.Args[0]
-			case isSel && isRespErrorType(info.TypeOf(sel.X)) && isRespErrorType(info.TypeOf(x)):
-				if _, ok := c.methods[sel.Sel.Name]; !ok {
-					c.methods[sel.Sel.Name] = x.Args
-				}
-				if c.inner == nil {
-					c.inner = x
-				}
-				next = sel.X
 			case isPkgFunc(obj, pathBridgev2, "WrapRespErr") && len(x.Args) == 2:
-				c.inner, next = nil, x.Args[1]
+				ch.inner = nil
+				return x.Args[1]
 			case isPkgFunc(obj, pathBridgev2, "WrapRespErrManual") && len(x.Args) == 3:
 				c.manual = x
-			}
-		case *ast.CompositeLit:
-			if isRespErrorType(info.TypeOf(x)) {
-				c.lit, c.fields = x, litFields(x)
 			}
 		case *ast.SelectorExpr:
 			if seen != nil {
@@ -131,32 +108,25 @@ func parseRespErr(info *types.Info, e ast.Expr, seen map[ast.Node]bool) *respErr
 		case *ast.Ident:
 			c.std = mautrixRespVar(info, x)
 		}
-		if next == nil {
-			break
-		}
-		cur = unparen(next)
-	}
-	c.root = cur
-	if c.inner == nil {
-		c.inner = cur
-	}
+		return nil
+	})
 	switch {
 	case c.lit != nil:
-		if code, ok := c.fields["ErrCode"]; ok {
-			c.code, c.codeKnown = constString(info, code)
-			if name, ok := standardVarSelector(info, code); ok && !c.codeKnown {
-				c.code, c.codeKnown = standardCodeOf(name)
+		code := c.fields["ErrCode"]
+		c.code, c.codeKnown = constString(info, code)
+		if sel, ok := unparen(code).(*ast.SelectorExpr); ok && !c.codeKnown && sel.Sel.Name == "ErrCode" {
+			if v := mautrixRespVar(info, sel.X); v != nil {
+				c.code, c.codeKnown = standardCodeOf(v.Name())
 			}
 		}
-		c.status = c.fields["StatusCode"]
 	case c.manual != nil:
 		c.code, c.codeKnown = constString(info, c.manual.Args[1])
 		c.status = c.manual.Args[2]
 	case c.std != nil:
 		c.code, c.codeKnown = standardCodeOf(c.std.Name())
 	}
-	if args := c.methods["WithStatus"]; len(args) == 1 {
-		c.status = args[0]
+	if status, ok := c.arg("WithStatus", "StatusCode"); ok {
+		c.status = status
 	}
 	if c.status != nil {
 		c.statusVal, c.statusKnown = constInt(info, c.status)
@@ -173,21 +143,21 @@ func (c *respErr) built() bool {
 
 // canRetry reports whether the value asks clients to retry, as direct media waiting on a phone does.
 func (c *respErr) canRetry(info *types.Info) bool {
-	args := c.methods["WithCanRetry"]
-	return len(args) == 1 && isTrue(info, args[0]) || isTrue(info, c.fields["CanRetry"])
+	e, _ := c.arg("WithCanRetry", "CanRetry")
+	retry, _ := constBool(info, e)
+	return retry
 }
 
 func (c *respErr) hasKind() bool {
-	_, method := c.methods["WithLoginErrorKind"]
-	_, field := c.fields["LoginErrorKind"]
-	return method || field
+	_, ok := c.arg("WithLoginErrorKind", "LoginErrorKind")
+	return ok
 }
 
 // rewritable reports whether a method call on a RespError variable can take the literal's place. A call
 // can't be addressed or stand in for an elided *RespError, and the variables' methods only set the
 // message and status.
 func (c *respErr) rewritable(pi *pkgInfo, info *types.Info) bool {
-	if u, ok := pi.parents[c.lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
+	if _, addressed := pi.outerValue(c.lit); addressed {
 		return false
 	}
 	if _, isPtr := info.TypeOf(c.lit).(*types.Pointer); isPtr {
@@ -219,39 +189,29 @@ func standardCodeOf(varName string) (string, bool) {
 }
 
 // eachRespErr calls fn for every outermost RespError expression in the package.
-func eachRespErr(pass *analysis.Pass, fn func(file *ast.File, c *respErr)) {
+func eachRespErr(pass *analysis.Pass, fn func(c *respErr)) {
 	info := pass.TypesInfo
-	seen := map[ast.Node]bool{}
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
+	eachExpr(pass, func(e ast.Expr, seen map[ast.Node]bool) {
+		switch e.(type) {
+		case *ast.CallExpr, *ast.CompositeLit, *ast.UnaryExpr:
+			if !isRespErrorType(info.TypeOf(e)) {
+				return
+			}
+		case *ast.Ident, *ast.SelectorExpr:
+			if mautrixRespVar(info, e) == nil {
+				return
+			}
+		default:
+			return
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			e, ok := n.(ast.Expr)
-			if !ok || seen[n] {
-				return true
-			}
-			switch e.(type) {
-			case *ast.CallExpr, *ast.CompositeLit, *ast.UnaryExpr:
-				if !isRespErrorType(info.TypeOf(e)) {
-					return true
-				}
-			case *ast.Ident, *ast.SelectorExpr:
-				if mautrixRespVar(info, e) == nil {
-					return true
-				}
-			default:
-				return true
-			}
-			fn(f, parseRespErr(info, e, seen))
-			return true
-		})
-	}
+		fn(parseRespErr(info, e, seen))
+	})
 }
 
 // checkRespErr implements the rules about what one RespError sends: LP002, LP004, LP005, LP007 and LP009.
-func checkRespErr(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr) {
+func checkRespErr(pass *analysis.Pass, pi *pkgInfo, c *respErr) {
 	info := pass.TypesInfo
+	file := enclosing[*ast.File](pi, c.node)
 	if c.statusKnown && autoRetriedStatuses[c.statusVal] && !c.canRetry(info) && !inDirectMedia(pi, info, c.node) {
 		switch {
 		case c.status != nil:
@@ -339,35 +299,15 @@ func runLP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	}
 
 	runLPLogin(pass, pi)
-	eachRespErr(pass, func(file *ast.File, c *respErr) {
-		checkRespErr(pass, pi, file, c)
+	eachRespErr(pass, func(c *respErr) {
+		checkRespErr(pass, pi, c)
 	})
-}
-
-// standardVarSelector matches mautrix.MLimitExceeded.ErrCode and returns "MLimitExceeded".
-func standardVarSelector(info *types.Info, e ast.Expr) (string, bool) {
-	sel, ok := unparen(e).(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "ErrCode" {
-		return "", false
-	}
-	inner, ok := sel.X.(*ast.SelectorExpr)
-	if !ok {
-		return "", false
-	}
-	obj := info.Uses[inner.Sel]
-	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != pathMautrix {
-		return "", false
-	}
-	return obj.Name(), true
 }
 
 // passedAsData reports whether lit, or &lit, is the argument for an interface{} parameter, like the body
 // of exhttp.WriteJSONResponse(w, status, body): it's serialized, and its StatusCode isn't what's sent.
 func passedAsData(info *types.Info, pi *pkgInfo, lit *ast.CompositeLit) bool {
-	var arg ast.Expr = lit
-	if u, ok := pi.parents[lit].(*ast.UnaryExpr); ok && u.Op == token.AND {
-		arg = u
-	}
+	arg, _ := pi.outerValue(lit)
 	call, ok := pi.parents[arg].(*ast.CallExpr)
 	if !ok || call.Ellipsis.IsValid() || info.TypeOf(call.Fun) == nil {
 		return false
@@ -423,14 +363,9 @@ func importName(file *ast.File, path string) (string, bool) {
 
 func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, varName string, defaultStatus int) (reportOpt, bool) {
 	info := pass.TypesInfo
-	mautrixName, ok := importName(file, pathMautrix)
-	if !ok || !c.rewritable(pi, info) {
+	text, ok := varText(pass, pi, file, c, pathMautrix, varName)
+	if !ok {
 		return nil, false
-	}
-	var b strings.Builder
-	b.WriteString(mautrixName + "." + varName)
-	if e, ok := c.fields["Err"]; ok {
-		b.WriteString(".WithMessage(" + nodeText(pass, e) + ")")
 	}
 	status := c.fields["StatusCode"]
 	statusVal, statusKnown := int64(defaultStatus), status == nil
@@ -442,11 +377,10 @@ func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, varN
 	case chained:
 	case c.code == "M_LIMIT_EXCEEDED" && statusKnown && statusVal == 429 && !c.canRetry(info) && !inDirectMedia(pi, info, c.lit):
 		// mautrix.MLimitExceeded is 429, which LP002 rejects.
-		b.WriteString(".WithStatus(" + statusBadRequest(file) + ")")
+		text += ".WithStatus(" + statusBadRequest(file) + ")"
 	case status != nil && !(statusKnown && statusVal == int64(defaultStatus)):
-		b.WriteString(".WithStatus(" + nodeText(pass, status) + ")")
+		text += ".WithStatus(" + nodeText(pass, status) + ")"
 	}
-	text := b.String()
 	if isNamed(info.TypeOf(c.lit), pathBridgev2, "RespError") {
 		bridgeName, ok := importName(file, pathBridgev2)
 		if !ok {
@@ -457,14 +391,27 @@ func lp007Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, varN
 	return withFix("Use mautrix."+varName, analysis.TextEdit{Pos: c.lit.Pos(), End: c.lit.End(), NewText: []byte(text)}), true
 }
 
+// varText returns the variable varName of the package at path, with the message of the literal c, as the
+// text that replaces the literal.
+func varText(pass *analysis.Pass, pi *pkgInfo, file *ast.File, c *respErr, path, varName string) (string, bool) {
+	name, ok := importName(file, path)
+	if !ok || !c.rewritable(pi, pass.TypesInfo) {
+		return "", false
+	}
+	text := name + "." + varName
+	if e, ok := c.fields["Err"]; ok {
+		text += ".WithMessage(" + nodeText(pass, e) + ")"
+	}
+	return text, true
+}
+
 // isPassthroughStatus reports whether e is a network status code being used as the HTTP status, through
 // a conversion like int(te.Code) if there is one.
 func isPassthroughStatus(pass *analysis.Pass, e ast.Expr) bool {
 	info := pass.TypesInfo
-	e = unparen(e)
-	if call, ok := e.(*ast.CallExpr); ok {
-		if tv, ok := info.Types[call.Fun]; ok && tv.IsType() && len(call.Args) == 1 {
-			e = unparen(call.Args[0])
+	if call, ok := unparen(e).(*ast.CallExpr); ok {
+		if arg, ok := conversionArg(info, call); ok {
+			e = arg
 		}
 	}
 	return isNetworkStatusField(netOf(pass), info, e)
@@ -529,18 +476,6 @@ func checkDuplicateValidation(pass *analysis.Pass, pi *pkgInfo, fd *ast.FuncDecl
 	})
 }
 
-func recvType(obj types.Object) types.Type {
-	f, ok := obj.(*types.Func)
-	if !ok {
-		return nil
-	}
-	sig := f.Type().(*types.Signature)
-	if sig.Recv() == nil {
-		return nil
-	}
-	return sig.Recv().Type()
-}
-
 func regexpPattern(info *types.Info, pi *pkgInfo, e ast.Expr) (string, bool) {
 	e = unparen(e)
 	switch x := e.(type) {
@@ -549,41 +484,36 @@ func regexpPattern(info *types.Info, pi *pkgInfo, e ast.Expr) (string, bool) {
 			return stringArg(info, x, 0)
 		}
 	case *ast.Ident, *ast.SelectorExpr:
-		if v := usedObj(info, x); isPkgVar(v) && v.Pkg() == pi.pass.Pkg {
-			if init := pi.pkgVar(v).init; init != nil {
-				return regexpPattern(info, pi, init)
-			}
+		if init := pi.initOf(usedObj(info, x)); init != nil {
+			return regexpPattern(info, pi, init)
 		}
 	}
 	return "", false
 }
 
 func loginFieldPatterns(pass *analysis.Pass) map[string]bool {
+	info := pass.TypesInfo
 	out := map[string]bool{}
-	for _, f := range pass.Files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.CompositeLit)
-			if !ok {
-				return true
-			}
-			t := pass.TypesInfo.TypeOf(lit)
-			if !isNamed(t, pathBridgev2, "LoginInputDataField") && !isNamed(t, pathBridgev2, "LoginCookieField") {
-				return true
-			}
-			if kv, ok := litField(lit, "Pattern"); ok {
-				if s, ok := constString(pass.TypesInfo, kv.Value); ok && s != "" {
+	inspectFiles(pass, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || !isNamed(info.TypeOf(lit), pathBridgev2, "LoginInputDataField") && !isNamed(info.TypeOf(lit), pathBridgev2, "LoginCookieField") {
+			return true
+		}
+		kv, ok := litField(lit, "Pattern")
+		if !ok {
+			return true
+		}
+		if s, ok := constString(info, kv.Value); ok && s != "" {
+			out[s] = true
+		} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
+				if s, ok := regexpPattern(info, infoFor(pass), sel.X); ok {
 					out[s] = true
-				} else if call, ok := unparen(kv.Value).(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
-						if s, ok := regexpPattern(pass.TypesInfo, infoFor(pass), sel.X); ok {
-							out[s] = true
-						}
-					}
 				}
 			}
-			return true
-		})
-	}
+		}
+		return true
+	})
 	return out
 }
 
@@ -597,14 +527,6 @@ func inDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
 	return usedOnlyInDirectMedia(pi, info, e)
 }
 
-func isTrue(info *types.Info, e ast.Expr) bool {
-	if e == nil {
-		return false
-	}
-	tv, ok := info.Types[e]
-	return ok && tv.Value != nil && tv.Value.Kind() == constant.Bool && constant.BoolVal(tv.Value)
-}
-
 // usedOnlyInDirectMedia reports whether e initialises a package-level variable that only direct media
 // functions use, like a shared "not ready" error that Download returns.
 func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
@@ -614,7 +536,7 @@ func usedOnlyInDirectMedia(pi *pkgInfo, info *types.Info, e ast.Expr) bool {
 	}
 	objs := map[types.Object]bool{}
 	for _, n := range spec.Names {
-		if obj, ok := info.Defs[n].(*types.Var); ok && obj.Parent() == obj.Pkg().Scope() {
+		if obj := info.Defs[n]; isPkgVar(obj) {
 			objs[obj] = true
 		}
 	}

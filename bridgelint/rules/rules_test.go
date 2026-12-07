@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"go/ast"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -188,7 +189,7 @@ func TestParseIgnore(t *testing.T) {
 		{text: "//bridgelint:ignore"},
 	}
 	for _, c := range cases {
-		entry := parseIgnore(c.text)
+		entry := parseIgnore(&ast.Comment{Text: c.text})
 		if entry == nil {
 			if c.rules != nil || c.reason != "" {
 				t.Errorf("parseIgnore(%q) = nil, want rules %v reason %q", c.text, c.rules, c.reason)

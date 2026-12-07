@@ -124,32 +124,25 @@ func (pi *pkgInfo) pkgVar(v types.Object) pkgVar {
 	pi.pkgVarsOnce.Do(func() {
 		info := pi.pass.TypesInfo
 		pi.pkgVars = map[types.Object]pkgVar{}
-		change := func(e ast.Expr) {
-			if obj := rootObj(info, e); obj != nil && obj.Pkg() == pi.pass.Pkg && obj.Parent() == obj.Pkg().Scope() {
-				pv := pi.pkgVars[obj]
-				pv.changed = true
-				pi.pkgVars[obj] = pv
-			}
+		update := func(v types.Object, fn func(pv *pkgVar)) {
+			pv := pi.pkgVars[v]
+			fn(&pv)
+			pi.pkgVars[v] = pv
 		}
-		for _, f := range pi.pass.Files {
-			for _, d := range f.Decls {
-				gd, ok := d.(*ast.GenDecl)
-				if !ok || gd.Tok != token.VAR {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					vs := spec.(*ast.ValueSpec)
-					for i, name := range vs.Names {
-						if obj := info.Defs[name]; obj != nil && i < len(vs.Values) {
-							pi.pkgVars[obj] = pkgVar{init: vs.Values[i]}
-						}
-					}
-				}
+		change := func(e ast.Expr) {
+			if v := pi.ownPkgVar(e); v != nil {
+				update(v, func(pv *pkgVar) { pv.changed = true })
 			}
 		}
 		for _, f := range pi.pass.Files {
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch x := n.(type) {
+				case *ast.ValueSpec:
+					for i, name := range x.Names {
+						if obj := info.Defs[name]; isPkgVar(obj) && i < len(x.Values) {
+							update(obj, func(pv *pkgVar) { pv.init = x.Values[i] })
+						}
+					}
 				case *ast.AssignStmt:
 					for _, lhs := range x.Lhs {
 						change(lhs)
@@ -266,16 +259,25 @@ type source struct {
 	wild bool
 }
 
-// once marks a source as being followed, and reports false when it already is.
-func (fo *follower) once(s source) (done func(), ok bool) {
-	if s.node == nil {
-		return func() {}, true
+// follow passes what s holds to expr, or to call when it's one of a call's results, unless there's nothing
+// to follow or s is being followed already, and reports whether it did.
+func (fo *follower) follow(s source, expr func(fr *frame, e ast.Expr), call func(fr *frame, c *ast.CallExpr, idx int)) bool {
+	if s.unknown || s.zero {
+		return false
 	}
-	if fo.nodes[s.node] {
-		return nil, false
+	if s.node != nil {
+		if fo.nodes[s.node] {
+			return false
+		}
+		fo.nodes[s.node] = true
+		defer delete(fo.nodes, s.node)
 	}
-	fo.nodes[s.node] = true
-	return func() { delete(fo.nodes, s.node) }, true
+	if s.call != nil {
+		call(s.fr, s.call, s.idx)
+	} else {
+		expr(s.fr, s.expr)
+	}
+	return true
 }
 
 // held returns where the value the local variable v has at use comes from, and whether v's address is

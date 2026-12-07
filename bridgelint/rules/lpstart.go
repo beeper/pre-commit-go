@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -116,7 +115,7 @@ func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
 	}
 	for _, name := range remoteStepTypes {
 		if c, ok := pi.bridgev2.Scope().Lookup(name).(*types.Const); ok {
-			if s, ok := constStringValue(c); ok {
+			if s, ok := stringVal(c.Val()); ok {
 				sf.remote[s] = true
 			}
 		}
@@ -129,18 +128,11 @@ func newStartFlow(pass *analysis.Pass, pi *pkgInfo) *startFlow {
 		if !ok || !isNamed(c.Type(), pathBridgev2, "LoginStepType") {
 			continue
 		}
-		if s, ok := constStringValue(c); ok && !sf.remote[s] {
+		if s, ok := stringVal(c.Val()); ok && !sf.remote[s] {
 			sf.local[s] = true
 		}
 	}
 	return sf
-}
-
-func constStringValue(c *types.Const) (string, bool) {
-	if c.Val() == nil || c.Val().Kind() != constant.String {
-		return "", false
-	}
-	return constant.StringVal(c.Val()), true
 }
 
 func (sf *startFlow) check() {
@@ -156,16 +148,7 @@ func (sf *startFlow) check() {
 			continue
 		}
 		obj, ok := sf.info.Defs[fd.Name].(*types.Func)
-		if !ok {
-			continue
-		}
-		sig := obj.Type().(*types.Signature)
-		ifaceName, ok := startMethods[obj.Name()]
-		if !ok || sig.Recv() == nil {
-			continue
-		}
-		iface := sf.pi.lookupIface(ifaceName)
-		if iface == nil || !implements(sig.Recv().Type(), iface) {
+		if !ok || !implements(recvType(obj), ifaceIn(sf.pi.bridgev2, startMethods[obj.Name()])) {
 			continue
 		}
 		cands = append(cands, candidate{fd: fd, obj: obj})
@@ -276,19 +259,14 @@ func (sf *startFlow) summary(f *types.Func) *stepSummary {
 }
 
 // ofSource returns the steps one of the places a step comes from can be.
-func (sf *startFlow) ofSource(fd *ast.FuncDecl, s source) stepValue {
+func (sf *startFlow) ofSource(fd *ast.FuncDecl, s source) (v stepValue) {
 	if s.zero {
-		return stepValue{}
+		return v
 	}
-	done, ok := sf.fo.once(s)
-	if !ok || s.unknown || s.wild {
+	if s.wild || !sf.fo.follow(s, func(_ *frame, e ast.Expr) { v = sf.exprStep(fd, e) }, func(_ *frame, call *ast.CallExpr, idx int) { v = sf.callStep(fd, call, idx) }) {
 		return stepValue{cls: stepUnknown}
 	}
-	defer done()
-	if s.call != nil {
-		return sf.callStep(fd, s.call, s.idx)
-	}
-	return sf.exprStep(fd, s.expr)
+	return v
 }
 
 // betterWitness reports whether w makes a clearer report than old: a path in the method itself over one
@@ -315,12 +293,12 @@ func (sf *startFlow) exprStep(fd *ast.FuncDecl, e ast.Expr) stepValue {
 			return sf.litStep(x)
 		}
 	case *ast.CallExpr:
-		if sf.info.Types[x.Fun].IsType() {
+		if _, ok := conversionArg(sf.info, x); ok {
 			break
 		}
 		return sf.callStep(fd, x, 0)
 	case *ast.Ident:
-		if x.Name == "nil" && sf.info.Uses[x] == types.Universe.Lookup("nil") {
+		if isNilIdent(sf.info, x) {
 			return stepValue{}
 		}
 		if obj, ok := sf.info.Uses[x].(*types.Var); ok {
@@ -400,8 +378,8 @@ func (sf *startFlow) firstLocal(f *types.Func) (ast.Node, string) {
 // variables whose address is taken and fields are unknown.
 func (sf *startFlow) varStep(fd *ast.FuncDecl, obj *types.Var, use ast.Node) stepValue {
 	if isPkgVar(obj) {
-		if pv := sf.pi.pkgVar(obj); pv.init != nil && !pv.changed && obj.Pkg() == sf.pass.Pkg {
-			return sf.exprStep(nil, pv.init)
+		if init := sf.pi.initOf(obj); init != nil {
+			return sf.exprStep(nil, init)
 		}
 		return stepValue{cls: stepUnknown}
 	}
@@ -461,7 +439,7 @@ func (sf *startFlow) netCalls(n ast.Node) []*ast.CallExpr {
 			if lit := asFuncLit(x.Fun); lit != nil {
 				calledLits[lit] = true
 			}
-			if f, ok := typeutil.Callee(sf.info, x).(*types.Func); ok && sf.net.reachesDirect(f) {
+			if f, ok := typeutil.Callee(sf.info, x).(*types.Func); ok && sf.net.reach(f, true) {
 				out = append(out, x)
 			}
 		}

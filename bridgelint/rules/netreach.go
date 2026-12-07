@@ -1,13 +1,13 @@
 package rules
 
 import (
+	"cmp"
 	"go/ast"
 	"go/token"
 	"go/types"
 	"maps"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -171,7 +171,7 @@ func runNet(pass *analysis.Pass) (any, error) {
 				}
 				return
 			}
-			network, directNet, refs, hidden := r.importedDirect(f)
+			network, directNet, refs, hidden := r.imported(f)
 			if network {
 				r.local[obj] = true
 			}
@@ -191,9 +191,8 @@ func runNet(pass *analysis.Pass) (any, error) {
 		// A function's own func parameters are followed where they're passed in, so calling one isn't a
 		// call that can't be followed.
 		params := map[types.Object]bool{}
-		sig := obj.Type().(*types.Signature)
-		for i := 0; i < sig.Params().Len(); i++ {
-			params[sig.Params().At(i)] = true
+		for p := range obj.Type().(*types.Signature).Params().Variables() {
+			params[p] = true
 		}
 		// Function literals count as part of the function only when they're called right away or passed
 		// to a call as a callback; one that's stored or returned runs later, if at all.
@@ -236,7 +235,8 @@ func runNet(pass *analysis.Pass) (any, error) {
 			callee := typeutil.Callee(pass.TypesInfo, call)
 			f, ok := callee.(*types.Func)
 			if !ok {
-				if _, builtin := callee.(*types.Builtin); !builtin && !pass.TypesInfo.Types[call.Fun].IsType() && asFuncLit(call.Fun) == nil && !params[callee] && passesContext(pass.TypesInfo, call) {
+				_, builtin := callee.(*types.Builtin)
+				if _, conversion := conversionArg(pass.TypesInfo, call); !builtin && !conversion && asFuncLit(call.Fun) == nil && !params[callee] && passesContext(pass.TypesInfo, call) {
 					r.hidden[obj] = true
 				}
 				return true
@@ -305,12 +305,8 @@ func runNet(pass *analysis.Pass) (any, error) {
 			r.network = true
 			continue
 		}
-		direct := map[ifaceRef]bool{}
-		for ref := range n.refs {
-			if !r.resolve(ref) {
-				direct[ref] = true
-			}
-		}
+		direct := maps.Clone(n.refs)
+		maps.DeleteFunc(direct, func(ref ifaceRef, _ bool) bool { return r.resolve(ref) })
 		set := map[ifaceRef]bool{}
 		addRefs(set, direct)
 		unresolved[obj] = set
@@ -318,15 +314,10 @@ func runNet(pass *analysis.Pass) (any, error) {
 			work = append(work, obj)
 		}
 	}
-	for len(work) > 0 {
-		obj := work[len(work)-1]
-		work = work[:len(work)-1]
-		for _, caller := range callers[obj] {
-			if set := unresolved[caller]; set != nil && addRefs(set, unresolved[obj]) {
-				work = append(work, caller)
-			}
-		}
-	}
+	toCallers(callers, work, func(caller, callee *types.Func) bool {
+		set := unresolved[caller]
+		return set != nil && addRefs(set, unresolved[callee])
+	})
 
 	for obj := range nodes {
 		if r.local[obj] {
@@ -335,14 +326,7 @@ func runNet(pass *analysis.Pass) (any, error) {
 			pass.ExportObjectFact(obj, &netFuncFact{Hidden: r.hidden[obj], Ifaces: sortedRefs(refs)})
 		}
 	}
-	if !r.network {
-		for _, imp := range pass.Pkg.Imports() {
-			if r.pkgReaches(imp) {
-				r.network = true
-				break
-			}
-		}
-	}
+	r.network = r.network || slices.ContainsFunc(pass.Pkg.Imports(), r.pkgReaches)
 	if r.network {
 		pass.ExportPackageFact(&netPkgFact{Network: true})
 	}
@@ -374,53 +358,20 @@ func addRefs(set, refs map[ifaceRef]bool) bool {
 
 // sortedRefs orders refs with context-taking calls first, since only those can make a call hidden.
 func sortedRefs(refs map[ifaceRef]bool) []ifaceRef {
-	out := make([]ifaceRef, 0, len(refs))
-	for ref := range refs {
-		out = append(out, ref)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
+	return slices.SortedFunc(maps.Keys(refs), func(a, b ifaceRef) int {
 		if a.Ctx != b.Ctx {
-			return a.Ctx
+			if a.Ctx {
+				return -1
+			}
+			return 1
 		}
-		return a.Pkg+"."+a.Type+"."+a.Method < b.Pkg+"."+b.Type+"."+b.Method
+		return cmp.Compare(a.Pkg+"."+a.Type+"."+a.Method, b.Pkg+"."+b.Type+"."+b.Method)
 	})
-	return out
 }
 
-// reaches reports whether calling f can reach the network.
-func (r *netReach) reaches(f *types.Func) bool {
-	if r == nil || f == nil || f.Pkg() == nil {
-		return false
-	}
-	f = f.Origin()
-	if isNetworkPrimitive(f) {
-		return true
-	}
-	if f.Pkg() == r.pass.Pkg {
-		if ref, ok := r.ifaceRefOf(f); ok {
-			return r.resolve(ref)
-		}
-		return r.local[f]
-	}
-	if ref, ok := r.ifaceRefOf(f); ok {
-		return r.resolve(ref)
-	}
-	network, refs, _ := r.imported(f)
-	if network {
-		return true
-	}
-	for _, ref := range refs {
-		if r.resolve(ref) {
-			return true
-		}
-	}
-	return false
-}
-
-// reachesDirect reports whether calling f reaches the network through calls f makes itself, not only
-// through callbacks it hands to other functions.
-func (r *netReach) reachesDirect(f *types.Func) bool {
+// reach reports whether calling f can reach the network, or with direct set, whether it does through calls
+// f makes itself, not only through callbacks it hands to other functions.
+func (r *netReach) reach(f *types.Func, direct bool) bool {
 	if r == nil || f == nil || f.Pkg() == nil {
 		return false
 	}
@@ -432,18 +383,10 @@ func (r *netReach) reachesDirect(f *types.Func) bool {
 		return r.resolve(ref)
 	}
 	if f.Pkg() == r.pass.Pkg {
-		return r.direct[f]
+		return direct && r.direct[f] || !direct && r.local[f]
 	}
-	_, direct, refs, _ := r.importedDirect(f)
-	if direct {
-		return true
-	}
-	for _, ref := range refs {
-		if r.resolve(ref) {
-			return true
-		}
-	}
-	return false
+	network, directNet, refs, _ := r.imported(f)
+	return direct && directNet || !direct && network || slices.ContainsFunc(refs, r.resolve)
 }
 
 // mightReach reports whether calling f can reach the network, or might: f takes a context, makes calls
@@ -451,15 +394,14 @@ func (r *netReach) reachesDirect(f *types.Func) bool {
 // keep a persistent connection write to it through io interfaces, func values and goroutines, so
 // following alone misses most of them.
 func (r *netReach) mightReach(f *types.Func, inModule bool) bool {
-	if r.reaches(f) {
+	if r.reach(f, false) {
 		return true
 	}
 	if r == nil || f == nil || f.Pkg() == nil {
 		return false
 	}
 	f = f.Origin()
-	sig, ok := f.Type().(*types.Signature)
-	if !ok || !takesContext(sig) || !inModule && !r.pkgReaches(f.Pkg()) {
+	if !hasParam(f.Type().(*types.Signature), isContext) || !inModule && !r.pkgReaches(f.Pkg()) {
 		return false
 	}
 	return r.isHidden(f)
@@ -471,33 +413,11 @@ func (r *netReach) isHidden(f *types.Func) bool {
 	if ref, ok := r.ifaceRefOf(f); ok {
 		return !r.bridgeIface(ref) && !r.implemented(ref)
 	}
-	if f.Pkg() == r.pass.Pkg {
-		if r.hidden[f] {
-			return true
-		}
-		for ref := range r.unresolved[f] {
-			if r.hiddenRef(ref) {
-				return true
-			}
-		}
-		return false
+	hidden, refs := r.hidden[f], slices.Collect(maps.Keys(r.unresolved[f]))
+	if f.Pkg() != r.pass.Pkg {
+		_, _, refs, hidden = r.imported(f)
 	}
-	if notFollowed(f.Pkg().Path()) {
-		return false
-	}
-	var fact netFuncFact
-	if !r.pass.ImportObjectFact(f, &fact) {
-		return false
-	}
-	if fact.Hidden {
-		return true
-	}
-	for _, ref := range fact.Ifaces {
-		if r.hiddenRef(ref) {
-			return true
-		}
-	}
-	return false
+	return hidden || slices.ContainsFunc(refs, r.hiddenRef)
 }
 
 // hiddenRef reports whether ref is a context-taking interface call that can't be followed: nothing
@@ -511,15 +431,7 @@ func (r *netReach) hiddenRef(ref ifaceRef) bool {
 // transport, so an implementation that can't be seen doesn't make the call a network one.
 func (r *netReach) bridgeIface(ref ifaceRef) bool {
 	pkg := r.pkgs[ref.Pkg]
-	if pkg == nil {
-		return false
-	}
-	for _, imp := range pkg.Imports() {
-		if imp.Path() == pathBridgev2 {
-			return true
-		}
-	}
-	return false
+	return pkg != nil && isBridgePkg(pkg)
 }
 
 // implemented reports whether any named type visible from this package implements ref's interface.
@@ -531,7 +443,7 @@ func (r *netReach) implemented(ref ifaceRef) bool {
 	if ok {
 		return v
 	}
-	iface := r.lookupIface(ref)
+	iface := ifaceIn(r.pkgs[ref.Pkg], ref.Type)
 	found := false
 	if iface != nil {
 	search:
@@ -558,19 +470,6 @@ func (r *netReach) implemented(ref ifaceRef) bool {
 	return found
 }
 
-func (r *netReach) lookupIface(ref ifaceRef) *types.Interface {
-	pkg := r.pkgs[ref.Pkg]
-	if pkg == nil {
-		return nil
-	}
-	tn, ok := pkg.Scope().Lookup(ref.Type).(*types.TypeName)
-	if !ok {
-		return nil
-	}
-	iface, _ := tn.Type().Underlying().(*types.Interface)
-	return iface
-}
-
 // pkgReaches reports whether a package is a network library: it, or a package it imports, has
 // functions that reach the network.
 func (r *netReach) pkgReaches(pkg *types.Package) bool {
@@ -595,12 +494,7 @@ func (r *netReach) pkgReaches(pkg *types.Package) bool {
 }
 
 // imported looks up a function from another package.
-func (r *netReach) imported(f *types.Func) (network bool, refs []ifaceRef, hidden bool) {
-	network, _, refs, hidden = r.importedDirect(f)
-	return network, refs, hidden
-}
-
-func (r *netReach) importedDirect(f *types.Func) (network, direct bool, refs []ifaceRef, hidden bool) {
+func (r *netReach) imported(f *types.Func) (network, direct bool, refs []ifaceRef, hidden bool) {
 	if f.Pkg() == nil {
 		return false, false, nil, false
 	}
@@ -658,7 +552,7 @@ func (r *netReach) resolve(ref ifaceRef) bool {
 	if known {
 		return true
 	}
-	iface := r.lookupIface(ref)
+	iface := ifaceIn(r.pkgs[ref.Pkg], ref.Type)
 	if iface == nil {
 		return false
 	}
@@ -696,15 +590,8 @@ func (r *netReach) resolve(ref ifaceRef) bool {
 }
 
 func isConcreteMethod(f *types.Func) bool {
-	if f == nil {
-		return false
-	}
-	sig, ok := f.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil {
-		return false
-	}
-	_, isIface := sig.Recv().Type().Underlying().(*types.Interface)
-	return !isIface
+	recv := recvType(f)
+	return recv != nil && !types.IsInterface(recv)
 }
 
 // notFollowed reports whether calls into this package aren't followed: the standard library (whose
@@ -728,33 +615,14 @@ func isNetworkPrimitive(f *types.Func) bool {
 	if isHTTPRoundTrip(f) {
 		return true
 	}
-	path := f.Pkg().Path()
-	if path != "net" && path != "crypto/tls" && path != "net/http" {
-		return false
-	}
-	sig := f.Type().(*types.Signature)
 	name := f.Name()
-	if path == "net/http" {
-		if sig.Recv() == nil {
-			return false
-		}
-		recv := recvTypeName(sig)
-		return recv == "Client" && slices.Contains(httpHelpers, name)
+	switch f.Pkg().Path() {
+	case "net/http":
+		return isHTTPClientCall(f)
+	case "net", "crypto/tls":
+		return strings.HasPrefix(name, "Dial") || recvType(f) != nil && (strings.HasPrefix(name, "Read") || strings.HasPrefix(name, "Write") || name == "Handshake" || name == "HandshakeContext")
 	}
-	if strings.HasPrefix(name, "Dial") {
-		return true
-	}
-	if sig.Recv() == nil {
-		return false
-	}
-	return strings.HasPrefix(name, "Read") || strings.HasPrefix(name, "Write") || name == "Handshake" || name == "HandshakeContext"
-}
-
-func recvTypeName(sig *types.Signature) string {
-	if named := namedType(sig.Recv().Type()); named != nil {
-		return named.Obj().Name()
-	}
-	return ""
+	return false
 }
 
 func asFuncLit(e ast.Expr) *ast.FuncLit {
@@ -780,11 +648,7 @@ func isFuncValue(info *types.Info, e ast.Expr) bool {
 // isBufferedConnIO matches a read or write on a bufio.Reader or Writer kept in a struct field, which is
 // how websocket and other framing libraries talk to their connection.
 func isBufferedConnIO(f *types.Func, call *ast.CallExpr) bool {
-	if f.Pkg() == nil || f.Pkg().Path() != "bufio" {
-		return false
-	}
-	sig, ok := f.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil {
+	if f.Pkg() == nil || f.Pkg().Path() != "bufio" || recvType(f) == nil {
 		return false
 	}
 	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
@@ -799,12 +663,7 @@ func isBufferedConnIO(f *types.Func, call *ast.CallExpr) bool {
 }
 
 func passesContext(info *types.Info, call *ast.CallExpr) bool {
-	for _, arg := range call.Args {
-		if isNamed(info.TypeOf(arg), "context", "Context") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return isContext(info.TypeOf(arg)) })
 }
 
 // receivedChans returns the channel variables body receives from.
@@ -829,17 +688,28 @@ func sendsTo(info *types.Info, body *ast.BlockStmt, chans map[types.Object]bool)
 	})
 }
 
-// markCallers adds to marked the functions that call one of from, and their callers.
-func markCallers(marked map[*types.Func]bool, callers map[*types.Func][]*types.Func, from []*types.Func) {
-	work := slices.Clone(from)
+// toCallers passes what each of work has on to its callers, and theirs: add reports whether the caller
+// changed.
+func toCallers(callers map[*types.Func][]*types.Func, work []*types.Func, add func(caller, callee *types.Func) bool) {
+	work = slices.Clone(work)
 	for len(work) > 0 {
-		obj := work[len(work)-1]
+		f := work[len(work)-1]
 		work = work[:len(work)-1]
-		for _, caller := range callers[obj] {
-			if !marked[caller] {
-				marked[caller] = true
+		for _, caller := range callers[f] {
+			if add(caller, f) {
 				work = append(work, caller)
 			}
 		}
 	}
+}
+
+// markCallers adds to marked the functions that call one of from, and their callers.
+func markCallers(marked map[*types.Func]bool, callers map[*types.Func][]*types.Func, from []*types.Func) {
+	toCallers(callers, from, func(caller, _ *types.Func) bool {
+		if marked[caller] {
+			return false
+		}
+		marked[caller] = true
+		return true
+	})
 }

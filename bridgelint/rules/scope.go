@@ -66,12 +66,15 @@ type pkgInfo struct {
 var pkgInfos sync.Map // *types.Package -> *pkgInfo
 
 func infoFor(pass *analysis.Pass) *pkgInfo {
-	if pi, ok := pkgInfos.Load(pass.Pkg); ok {
-		return pi.(*pkgInfo)
+	return loadOrBuild(&pkgInfos, pass.Pkg, func() *pkgInfo { return buildInfo(pass) })
+}
+
+func loadOrBuild[T any](m *sync.Map, key any, build func() T) T {
+	if v, ok := m.Load(key); ok {
+		return v.(T)
 	}
-	pi := buildInfo(pass)
-	actual, _ := pkgInfos.LoadOrStore(pass.Pkg, pi)
-	return actual.(*pkgInfo)
+	v, _ := m.LoadOrStore(key, build())
+	return v.(T)
 }
 
 func buildInfo(pass *analysis.Pass) *pkgInfo {
@@ -81,11 +84,7 @@ func buildInfo(pass *analysis.Pass) *pkgInfo {
 		scopes:  map[*ast.FuncDecl]Scope{},
 		parents: map[ast.Node]ast.Node{},
 	}
-	for _, imp := range pass.Pkg.Imports() {
-		if imp.Path() == pathBridgev2 {
-			pi.bridgev2 = imp
-		}
-	}
+	pi.bridgev2 = importOf(pass.Pkg, pathBridgev2)
 	pi.isBridge = pi.bridgev2 != nil
 	for _, f := range pass.Files {
 		var stack []ast.Node
@@ -116,15 +115,29 @@ func buildInfo(pass *analysis.Pass) *pkgInfo {
 	return pi
 }
 
-func (pi *pkgInfo) lookupIface(name string) *types.Interface {
-	if pi.bridgev2 == nil {
+func importOf(pkg *types.Package, path string) *types.Package {
+	for _, imp := range pkg.Imports() {
+		if imp.Path() == path {
+			return imp
+		}
+	}
+	return nil
+}
+
+// isBridgePkg reports whether pkg is a bridge package: one that imports bridgev2.
+func isBridgePkg(pkg *types.Package) bool {
+	return importOf(pkg, pathBridgev2) != nil
+}
+
+func ifaceIn(pkg *types.Package, name string) *types.Interface {
+	if pkg == nil {
 		return nil
 	}
-	obj := pi.bridgev2.Scope().Lookup(name)
-	if obj == nil {
+	tn, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+	if !ok {
 		return nil
 	}
-	iface, _ := obj.Type().Underlying().(*types.Interface)
+	iface, _ := tn.Type().Underlying().(*types.Interface)
 	return iface
 }
 
@@ -142,27 +155,26 @@ func implements(t types.Type, iface *types.Interface) bool {
 }
 
 func (pi *pkgInfo) classify() {
-	networkAPI := pi.lookupIface("NetworkAPI")
-	networkConnector := pi.lookupIface("NetworkConnector")
-	loginProcess := pi.lookupIface("LoginProcess")
-	directMediable := pi.lookupIface("DirectMediableNetwork")
+	networkAPI := ifaceIn(pi.bridgev2, "NetworkAPI")
+	networkConnector := ifaceIn(pi.bridgev2, "NetworkConnector")
+	loginProcess := ifaceIn(pi.bridgev2, "LoginProcess")
+	directMediable := ifaceIn(pi.bridgev2, "DirectMediableNetwork")
 	loginMethods := map[string]bool{}
 	for _, name := range pi.bridgev2.Scope().Names() {
 		if !strings.HasPrefix(name, "LoginProcess") {
 			continue
 		}
-		if iface := pi.lookupIface(name); iface != nil {
+		if iface := ifaceIn(pi.bridgev2, name); iface != nil {
 			for i := 0; i < iface.NumMethods(); i++ {
 				loginMethods[iface.Method(i).Name()] = true
 			}
 		}
 	}
 	for obj, fd := range pi.decls {
-		sig := obj.Type().(*types.Signature)
-		if sig.Recv() == nil {
+		recv := recvType(obj)
+		if recv == nil {
 			continue
 		}
-		recv := sig.Recv().Type()
 		name := obj.Name()
 		var scope Scope
 		if implements(recv, networkAPI) {
@@ -261,6 +273,43 @@ func calleeObj(info *types.Info, call *ast.CallExpr) types.Object {
 	return typeutil.Callee(info, call)
 }
 
+func recvType(obj types.Object) types.Type {
+	if f, ok := obj.(*types.Func); ok {
+		if recv := f.Type().(*types.Signature).Recv(); recv != nil {
+			return recv.Type()
+		}
+	}
+	return nil
+}
+
+func recvTypeName(f *types.Func) string {
+	if named := namedType(recvType(f)); named != nil {
+		return named.Obj().Name()
+	}
+	return ""
+}
+
+// conversionArg returns the operand of a type conversion like int(x).
+func conversionArg(info *types.Info, call *ast.CallExpr) (ast.Expr, bool) {
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() && len(call.Args) == 1 {
+		return call.Args[0], true
+	}
+	return nil, false
+}
+
+func hasParam(sig *types.Signature, match func(types.Type) bool) bool {
+	for p := range sig.Params().Variables() {
+		if match(p.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContext(t types.Type) bool {
+	return isNamed(t, "context", "Context")
+}
+
 // namedType returns the named type t is, or points to, and nil for any other type.
 func namedType(t types.Type) *types.Named {
 	if p, ok := t.(*types.Pointer); ok {
@@ -320,14 +369,27 @@ func isErrorInterface(t types.Type) bool {
 }
 
 func constString(info *types.Info, e ast.Expr) (string, bool) {
-	tv, ok := info.Types[e]
-	if !ok || tv.Value == nil {
+	return stringVal(info.Types[e].Value)
+}
+
+func stringVal(v constant.Value) (string, bool) {
+	if v == nil || v.Kind() != constant.String {
 		return "", false
 	}
-	if tv.Value.Kind() == constant.String {
-		return constant.StringVal(tv.Value), true
+	return constant.StringVal(v), true
+}
+
+func isConstString(info *types.Info, e ast.Expr, want string) bool {
+	s, ok := constString(info, e)
+	return ok && s == want
+}
+
+func constBool(info *types.Info, e ast.Expr) (value, ok bool) {
+	v := info.Types[e].Value
+	if v == nil || v.Kind() != constant.Bool {
+		return false, false
 	}
-	return tv.Value.ExactString(), true
+	return constant.BoolVal(v), true
 }
 
 func constInt(info *types.Info, e ast.Expr) (int64, bool) {
@@ -392,6 +454,27 @@ func inspectFunc(body *ast.BlockStmt, fn func(ast.Node) bool) {
 	})
 }
 
+// compositeOf returns the composite literal e builds, looking through & and parentheses.
+func compositeOf(e ast.Expr) *ast.CompositeLit {
+	e = unparen(e)
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = unparen(u.X)
+	}
+	lit, _ := e.(*ast.CompositeLit)
+	return lit
+}
+
+func litField(lit *ast.CompositeLit, name string) (*ast.KeyValueExpr, bool) {
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == name {
+				return kv, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // litFields returns the keyed fields of a struct literal.
 func litFields(lit *ast.CompositeLit) map[string]ast.Expr {
 	fields := map[string]ast.Expr{}
@@ -437,6 +520,18 @@ func inspectFiles(pass *analysis.Pass, fn func(ast.Node) bool) {
 	}
 }
 
+// fieldRecv returns the type whose field e reads, when e selects a field called one of names.
+func fieldRecv(info *types.Info, e ast.Expr, names ...string) types.Type {
+	sel, ok := unparen(e).(*ast.SelectorExpr)
+	if !ok || !slices.Contains(names, sel.Sel.Name) {
+		return nil
+	}
+	if s, ok := info.Selections[sel]; ok && s.Kind() == types.FieldVal {
+		return s.Recv()
+	}
+	return nil
+}
+
 // usedObj returns the object e names, as an identifier or a selector.
 func usedObj(info *types.Info, e ast.Expr) types.Object {
 	switch x := unparen(e).(type) {
@@ -460,6 +555,40 @@ func usesObj(info *types.Info, e ast.Node, obj types.Object) bool {
 func isPkgVar(obj types.Object) bool {
 	v, ok := obj.(*types.Var)
 	return ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+}
+
+// ownPkgVar returns the package-level variable of the package being linted at the root of e: v in v,
+// v.f, v[i] or *v.
+func (pi *pkgInfo) ownPkgVar(e ast.Expr) *types.Var {
+	if v, ok := rootObj(pi.pass.TypesInfo, e).(*types.Var); ok && isPkgVar(v) && v.Pkg() == pi.pass.Pkg {
+		return v
+	}
+	return nil
+}
+
+// initOf returns what a package-level variable of the package being linted is declared with, when nothing
+// else sets it.
+func (pi *pkgInfo) initOf(v types.Object) ast.Expr {
+	if !isPkgVar(v) || v.Pkg() != pi.pass.Pkg {
+		return nil
+	}
+	if pv := pi.pkgVar(v); !pv.changed {
+		return pv.init
+	}
+	return nil
+}
+
+// refersTo reports whether e is v, its address or its field: v, &v or v.field.
+func refersTo(info *types.Info, e ast.Expr, v types.Object, field string) bool {
+	e = unparen(e)
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = unparen(u.X)
+	}
+	if sel, ok := e.(*ast.SelectorExpr); ok && sel.Sel.Name == field {
+		e = sel.X
+	}
+	id := identOf(e)
+	return id != nil && info.ObjectOf(id) == v
 }
 
 // errorsIsAs matches errors.Is(err, target) and errors.As(err, &target), and returns their arguments.
@@ -522,29 +651,37 @@ func pathWithin(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+"/")
 }
 
-// storedIn returns the expression a composite literal, or its address, is assigned to or declared as, and
-// nil when it's used any other way.
-func (pi *pkgInfo) storedIn(lit *ast.CompositeLit) ast.Expr {
-	var value ast.Expr = lit
+// outerValue returns the expression e is used as, past the parentheses and & around it, and whether its
+// address is taken.
+func (pi *pkgInfo) outerValue(e ast.Expr) (outer ast.Expr, addressed bool) {
 	for {
-		switch p := pi.parents[value].(type) {
+		switch p := pi.parents[e].(type) {
 		case *ast.ParenExpr:
-			value = p
+			e = p
 			continue
 		case *ast.UnaryExpr:
 			if p.Op == token.AND {
-				value = p
+				e, addressed = p, true
 				continue
 			}
-		case *ast.AssignStmt:
-			if i := slices.Index(p.Rhs, value); i >= 0 && len(p.Lhs) == len(p.Rhs) {
-				return p.Lhs[i]
-			}
-		case *ast.ValueSpec:
-			if i := slices.Index(p.Values, value); i >= 0 && i < len(p.Names) {
-				return p.Names[i]
-			}
 		}
-		return nil
+		return e, addressed
 	}
+}
+
+// storedIn returns the expression a composite literal, or its address, is assigned to or declared as, and
+// nil when it's used any other way.
+func (pi *pkgInfo) storedIn(lit *ast.CompositeLit) ast.Expr {
+	value, _ := pi.outerValue(lit)
+	switch p := pi.parents[value].(type) {
+	case *ast.AssignStmt:
+		if i := slices.Index(p.Rhs, value); i >= 0 && len(p.Lhs) == len(p.Rhs) {
+			return p.Lhs[i]
+		}
+	case *ast.ValueSpec:
+		if i := slices.Index(p.Values, value); i >= 0 && i < len(p.Names) {
+			return p.Names[i]
+		}
+	}
+	return nil
 }

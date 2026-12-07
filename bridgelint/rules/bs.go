@@ -5,10 +5,10 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"unicode"
 
@@ -54,14 +54,9 @@ type stateLit struct {
 }
 
 func runBS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
-	keys := CollectHumanErrorKeys(pass.TypesInfo, pass.Files)
+	keys := humanErrorKeys(pass)
 	if len(keys) > 0 {
-		own := make([]string, 0, len(keys))
-		for k := range keys {
-			own = append(own, k)
-		}
-		sort.Strings(own)
-		pass.ExportPackageFact(&humanKeysFact{Keys: own})
+		pass.ExportPackageFact(&humanKeysFact{Keys: slices.Sorted(maps.Keys(keys))})
 	}
 	for _, pf := range pass.AllPackageFacts() {
 		if hk, ok := pf.Fact.(*humanKeysFact); ok {
@@ -82,34 +77,35 @@ func runBS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	checkDisconnectEvents(pass, cfg)
 }
 
-// CollectHumanErrorKeys returns the codes registered in status.BridgeStateErrorMap literals and assignments.
-func CollectHumanErrorKeys(info *types.Info, files []*ast.File) map[string]bool {
+// humanErrorKeys returns the codes registered in status.BridgeStateErrorMap literals and assignments.
+func humanErrorKeys(pass *analysis.Pass) map[string]bool {
+	info := pass.TypesInfo
+	isMap := func(e ast.Expr) bool { return isNamed(info.TypeOf(e), pathStatus, "BridgeStateErrorMap") }
 	keys := map[string]bool{}
-	for _, f := range files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.CompositeLit:
-				if isNamed(info.TypeOf(x), pathStatus, "BridgeStateErrorMap") {
-					for _, elt := range x.Elts {
-						if kv, ok := elt.(*ast.KeyValueExpr); ok {
-							if s, ok := constString(info, kv.Key); ok {
-								keys[s] = true
-							}
-						}
-					}
-				}
-			case *ast.AssignStmt:
-				for _, lhs := range x.Lhs {
-					if idx, ok := lhs.(*ast.IndexExpr); ok && isNamed(info.TypeOf(idx.X), pathStatus, "BridgeStateErrorMap") {
-						if s, ok := constString(info, idx.Index); ok {
-							keys[s] = true
-						}
+	add := func(e ast.Expr) {
+		if s, ok := constString(info, e); ok {
+			keys[s] = true
+		}
+	}
+	inspectFiles(pass, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			if isMap(x) {
+				for _, elt := range x.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						add(kv.Key)
 					}
 				}
 			}
-			return true
-		})
-	}
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if idx, ok := lhs.(*ast.IndexExpr); ok && isMap(idx.X) {
+					add(idx.Index)
+				}
+			}
+		}
+		return true
+	})
 	return keys
 }
 
@@ -155,8 +151,7 @@ func mergeLaterAssignments(pass *analysis.Pass, pi *pkgInfo, sl *stateLit) {
 		return
 	}
 	v := pass.TypesInfo.ObjectOf(target)
-	u, isUnary := pi.parents[sl.lit].(*ast.UnaryExpr)
-	isPtr := isUnary && u.Op == token.AND
+	_, isPtr := pi.outerValue(sl.lit)
 	isV := func(e ast.Expr) bool {
 		id, ok := unparen(e).(*ast.Ident)
 		return ok && pass.TypesInfo.ObjectOf(id) == v
@@ -164,12 +159,8 @@ func mergeLaterAssignments(pass *analysis.Pass, pi *pkgInfo, sl *stateLit) {
 	// A field set through the variable counts while it still holds this literal.
 	ff := pi.flow(sl.fn)
 	holdsLit := func(at ast.Node) bool {
-		p, ok := ff.pointOf(at)
-		if !ok {
-			return true
-		}
-		defs, _ := ff.reaching(v, p)
-		return slices.ContainsFunc(defs, func(d flowDef) bool { return containsNode(d.node, sl.lit) })
+		defs, _, ok := ff.reachingAt(v, at)
+		return !ok || slices.ContainsFunc(defs, func(d flowDef) bool { return containsNode(d.node, sl.lit) })
 	}
 	inspectFunc(funcBody(sl.fn), func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -246,7 +237,7 @@ func checkStateLit(pass *analysis.Pass, pi *pkgInfo, ef *errFlow, cfg *Config, s
 
 	// BS005
 	if isErrorState && sl.codeOK && sl.code != "" && !keys[sl.code] {
-		if msg, ok := sl.fields["Message"]; !ok || isEmptyString(info, msg) {
+		if msg, ok := sl.fields["Message"]; !ok || isConstString(info, msg, "") {
 			report(pass, lit, BS005, fmt.Sprintf("code %q has no Message and no status.BridgeStateHumanErrors entry", sl.code))
 		}
 	}
@@ -267,11 +258,6 @@ func checkStateLit(pass *analysis.Pass, pi *pkgInfo, ef *errFlow, cfg *Config, s
 	}
 }
 
-func isErrorsIsCall(info *types.Info, e ast.Expr) bool {
-	_, _, ok := errorsIsAs(info, e)
-	return ok
-}
-
 // condUsesError reports whether cond reads a variable that holds an error.
 func condUsesError(info *types.Info, cond ast.Expr) bool {
 	return anyNode(cond, func(n ast.Node) bool {
@@ -285,7 +271,7 @@ func condUsesError(info *types.Info, cond ast.Expr) bool {
 // without telling errors apart.
 func isNilCheck(info *types.Info, cond ast.Expr) bool {
 	be, ok := unparen(cond).(*ast.BinaryExpr)
-	return ok && (be.Op == token.EQL || be.Op == token.NEQ) && isErrorType(info.TypeOf(be.X)) && info.Types[be.Y].IsNil()
+	return ok && (be.Op == token.EQL || be.Op == token.NEQ) && isErrorType(info.TypeOf(be.X)) && isNilIdent(info, be.Y)
 }
 
 // comparesRawError reports whether cond is `err <op> ...` on an error returned unchanged by a network call.
@@ -331,11 +317,6 @@ func sprintfFormat(info *types.Info, e ast.Expr) (string, bool) {
 	return format, true
 }
 
-func isEmptyString(info *types.Info, e ast.Expr) bool {
-	s, ok := constString(info, e)
-	return ok && s == ""
-}
-
 // authGuarded reports whether n is only reached when the code has established that the session was
 // rejected: every way there takes a branch where a status is 401 or 403, or where errors.Is or errors.As
 // matched one of the configured auth_errors, so `code != 401` guards what follows its else.
@@ -345,38 +326,40 @@ func authGuarded(pass *analysis.Pass, pi *pkgInfo, cfg *Config, n ast.Node) bool
 	}
 	ff := pi.flow(pi.enclosingFunc(n))
 	return ff != nil && ff.holds(n, func(cond ast.Node, want bool) bool {
-		if be, ok := cond.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
-			return (be.Op == token.EQL) == want && (isAuthStatus(pass.TypesInfo, be.X) || isAuthStatus(pass.TypesInfo, be.Y))
-		}
-		call, ok := cond.(*ast.CallExpr)
-		return ok && want && isAuthErrorCheck(pass, cfg, call)
+		rejected, ok := authTest(pass, cfg, cond)
+		return ok && rejected == want
 	})
 }
 
-// condChecksAuth reports whether cond tests for a rejected session either way: a comparison against
-// HTTP 401 or 403, or errors.Is/As against one of the configured auth_errors.
+// condChecksAuth reports whether cond tests for a rejected session either way.
 func condChecksAuth(pass *analysis.Pass, cfg *Config, cond ast.Expr) bool {
 	return anyNode(cond, func(n ast.Node) bool {
-		if be, ok := n.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
-			return isAuthStatus(pass.TypesInfo, be.X) || isAuthStatus(pass.TypesInfo, be.Y)
-		}
-		call, ok := n.(*ast.CallExpr)
-		return ok && isAuthErrorCheck(pass, cfg, call)
+		_, ok := authTest(pass, cfg, n)
+		return ok
 	})
 }
 
-func isAuthStatus(info *types.Info, e ast.Expr) bool {
-	v, ok := constInt(info, e)
-	return ok && (v == 401 || v == 403)
-}
-
-// isAuthErrorCheck matches errors.Is/As against one of the configured auth_errors.
-func isAuthErrorCheck(pass *analysis.Pass, cfg *Config, call *ast.CallExpr) bool {
-	_, target, ok := errorsIsAs(pass.TypesInfo, call)
+// authTest reports whether n tests for a rejected session, and which way it turns out when the session
+// was rejected: a comparison of a status with HTTP 401 or 403, or errors.Is/As against one of the
+// configured auth_errors.
+func authTest(pass *analysis.Pass, cfg *Config, n ast.Node) (rejected, ok bool) {
+	info := pass.TypesInfo
+	isAuthStatus := func(e ast.Expr) bool {
+		v, ok := constInt(info, e)
+		return ok && (v == 401 || v == 403)
+	}
+	if be, ok := n.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
+		return be.Op == token.EQL, isAuthStatus(be.X) || isAuthStatus(be.Y)
+	}
+	e, ok := n.(ast.Expr)
+	if !ok {
+		return false, false
+	}
+	_, target, ok := errorsIsAs(info, e)
 	if u, isAddr := unparen(target).(*ast.UnaryExpr); isAddr && u.Op == token.AND {
 		target = u.X
 	}
-	return ok && matchesQualified(usedObj(pass.TypesInfo, target), cfg.AuthErrors)
+	return true, ok && matchesQualified(usedObj(info, target), cfg.AuthErrors)
 }
 
 // matchesQualified reports whether obj is named by one of names, each either a bare name or
@@ -422,7 +405,8 @@ func isCatchAllAuth(pass *analysis.Pass, pi *pkgInfo, ef *errFlow, cfg *Config, 
 			catchAll = br.clause.List == nil && anyNode(x.Body, func(n ast.Node) bool {
 				cc, ok := n.(*ast.CaseClause)
 				return ok && slices.ContainsFunc(cc.List, func(e ast.Expr) bool {
-					return isErrorType(info.TypeOf(e)) || isErrorsIsCall(info, e)
+					_, _, isCheck := errorsIsAs(info, e)
+					return isCheck || isErrorType(info.TypeOf(e))
 				})
 			})
 		case *ast.IfStmt:
@@ -448,43 +432,31 @@ func isCatchAllAuth(pass *analysis.Pass, pi *pkgInfo, ef *errFlow, cfg *Config, 
 // checkDisconnectEvents implements BS009.
 func checkDisconnectEvents(pass *analysis.Pass, cfg *Config) {
 	for path, wanted := range cfg.DisconnectEvents {
-		var lib *types.Package
-		for _, imp := range pass.Pkg.Imports() {
-			if imp.Path() == path {
-				lib = imp
-			}
-		}
+		lib := importOf(pass.Pkg, path)
 		if lib == nil {
 			continue
 		}
 		var switches []*ast.TypeSwitchStmt
 		covered := map[string]bool{}
-		for _, f := range pass.Files {
-			ast.Inspect(f, func(n ast.Node) bool {
-				ts, ok := n.(*ast.TypeSwitchStmt)
-				if !ok {
-					return true
-				}
-				fromLib := false
-				for _, s := range ts.Body.List {
-					cc := s.(*ast.CaseClause)
-					for _, e := range cc.List {
-						t := pass.TypesInfo.TypeOf(e)
-						name := typeNameIn(t, lib)
-						if name != "" {
-							covered[name] = true
-							if eventTypeNameRegex.MatchString(name) || slices.Contains(wanted, name) {
-								fromLib = true
-							}
-						}
+		inspectFiles(pass, func(n ast.Node) bool {
+			ts, ok := n.(*ast.TypeSwitchStmt)
+			if !ok {
+				return true
+			}
+			fromLib := false
+			for _, s := range ts.Body.List {
+				for _, e := range s.(*ast.CaseClause).List {
+					if name := typeNameIn(pass.TypesInfo.TypeOf(e), lib); name != "" {
+						covered[name] = true
+						fromLib = fromLib || eventTypeNameRegex.MatchString(name) || slices.Contains(wanted, name)
 					}
 				}
-				if fromLib {
-					switches = append(switches, ts)
-				}
-				return true
-			})
-		}
+			}
+			if fromLib {
+				switches = append(switches, ts)
+			}
+			return true
+		})
 		if len(switches) == 0 {
 			continue
 		}

@@ -24,24 +24,18 @@ var (
 )
 
 func runGR(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
+	for _, fd := range pi.declsInOrder() {
+		if isTestFile(pass, fd) {
 			continue
 		}
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			checkBodyClose(pass, fd)
-			checkRetryBody(pass, fd)
-			if pi.isBridge {
-				checkCursorBeforeHandled(pass, fd)
-			}
+		checkBodyClose(pass, fd)
+		checkRetryBody(pass, fd)
+		checkExits(pass, fd)
+		if pi.isBridge {
+			checkCursorBeforeHandled(pass, fd)
 		}
-		checkHTTPWithoutCtx(pass, f)
-		checkExits(pass, pi, f)
 	}
+	checkHTTPWithoutCtx(pass)
 	if pi.isBridge {
 		checkSharedState(pass, pi)
 		checkCapabilitiesID(pass, pi)
@@ -90,80 +84,50 @@ func checkBodyClose(pass *analysis.Pass, fd *ast.FuncDecl) {
 		return true
 	})
 	for _, rv := range vars {
-		closed, escapes := false, false
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
+		// The response is passed on when it, or its body, is an argument, a result, a value assigned or part
+		// of a literal.
+		passed := func(e ast.Expr) bool {
+			if kv, ok := e.(*ast.KeyValueExpr); ok {
+				e = kv.Value
+			}
+			return refersTo(info, e, rv.obj, "Body")
+		}
+		handled := anyNode(fd.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.SelectorExpr:
-				if inner, ok := x.X.(*ast.SelectorExpr); ok && x.Sel.Name == "Close" && inner.Sel.Name == "Body" {
-					if id, ok := inner.X.(*ast.Ident); ok && info.ObjectOf(id) == rv.obj {
-						closed = true
-					}
-				}
+				inner, ok := x.X.(*ast.SelectorExpr)
+				return ok && x.Sel.Name == "Close" && inner.Sel.Name == "Body" && identOf(inner.X) != nil && info.ObjectOf(identOf(inner.X)) == rv.obj
 			case *ast.CallExpr:
-				for _, arg := range x.Args {
-					if usesObjDirectly(info, arg, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Args, passed)
 			case *ast.ReturnStmt:
-				for _, r := range x.Results {
-					if usesObjDirectly(info, r, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Results, passed)
 			case *ast.AssignStmt:
-				if x != rv.node {
-					for _, r := range x.Rhs {
-						if usesObjDirectly(info, r, rv.obj) {
-							escapes = true
-						}
-					}
-				}
+				return x != rv.node && slices.ContainsFunc(x.Rhs, passed)
 			case *ast.CompositeLit:
-				for _, elt := range x.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						elt = kv.Value
-					}
-					if usesObjDirectly(info, elt, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Elts, passed)
 			}
-			return true
+			return false
 		})
-		if !closed && !escapes {
+		if !handled {
 			report(pass, rv.node, GR001, fmt.Sprintf("%s.Body is never closed; add defer %s.Body.Close() after the error check", rv.obj.Name(), rv.obj.Name()))
 		}
 	}
 }
 
-func usesObjDirectly(info *types.Info, e ast.Expr, obj types.Object) bool {
-	e = unparen(e)
-	if u, ok := e.(*ast.UnaryExpr); ok {
-		e = u.X
-	}
-	if sel, ok := e.(*ast.SelectorExpr); ok && sel.Sel.Name == "Body" {
-		e = sel.X
-	}
-	id, ok := e.(*ast.Ident)
-	return ok && info.ObjectOf(id) == obj
-}
-
 // checkHTTPWithoutCtx implements GR002.
-func checkHTTPWithoutCtx(pass *analysis.Pass, f *ast.File) {
-	info := pass.TypesInfo
-	ast.Inspect(f, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			obj := calleeObj(info, x)
-			if isPkgFunc(obj, "net/http", httpHelpers...) {
-				if _, isFunc := obj.(*types.Func); isFunc && recvType(obj) == nil {
-					report(pass, x, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
-				}
+func checkHTTPWithoutCtx(pass *analysis.Pass) {
+	inspectFiles(pass, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch obj := calleeObj(pass.TypesInfo, call); {
+		case isPkgFunc(obj, "net/http", httpHelpers...) && recvType(obj) == nil:
+			if _, isFunc := obj.(*types.Func); isFunc {
+				report(pass, call, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
 			}
-			if isPkgFunc(obj, "net/http", "NewRequest") {
-				report(pass, x, GR002, "http.NewRequest has no context, so the request can't be cancelled; use http.NewRequestWithContext")
-			}
+		case isPkgFunc(obj, "net/http", "NewRequest"):
+			report(pass, call, GR002, "http.NewRequest has no context, so the request can't be cancelled; use http.NewRequestWithContext")
 		}
 		return true
 	})
@@ -193,7 +157,7 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 			return true
 		}
 		body := unparen(call.Args[bodyIdx])
-		if id, ok := body.(*ast.Ident); ok && id.Name == "nil" {
+		if isNilIdent(info, body) {
 			return true
 		}
 		if sel, ok := body.(*ast.SelectorExpr); ok && sel.Sel.Name == "NoBody" {
@@ -252,8 +216,7 @@ func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
 	return anyNode(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			sel, ok := info.Selections[x]
-			return ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request")
+			return isHTTPStruct(fieldRecv(info, x, "GetBody"), "Request")
 		case *ast.CompositeLit:
 			_, ok := litField(x, "GetBody")
 			return ok && isHTTPStruct(info.TypeOf(x), "Request")
@@ -263,34 +226,26 @@ func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
 }
 
 // checkExits implements GR004.
-func checkExits(pass *analysis.Pass, pi *pkgInfo, f *ast.File) {
-	if pass.Pkg.Name() == "main" {
+func checkExits(pass *analysis.Pass, fd *ast.FuncDecl) {
+	if pass.Pkg.Name() == "main" || (fd.Recv == nil && fd.Name.Name == "init") || strings.HasPrefix(fd.Name.Name, "Must") || strings.HasPrefix(fd.Name.Name, "must") {
 		return
 	}
-	info := pass.TypesInfo
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil || (fd.Recv == nil && fd.Name.Name == "init") || strings.HasPrefix(fd.Name.Name, "Must") || strings.HasPrefix(fd.Name.Name, "must") {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			obj := calleeObj(info, call)
-			switch {
-			case isPkgFunc(obj, "os", "Exit"):
-				report(pass, call, GR004, "os.Exit in connector or library code kills every login on the process; return an error instead")
-			// Panic variants aren't reported: they're a logged panic, and plain panics aren't either.
-			case isPkgFunc(obj, "log", "Fatal", "Fatalf", "Fatalln"):
-				report(pass, call, GR004, fmt.Sprintf("log.%s in connector or library code kills the process; return an error instead", obj.Name()))
-			case isPkgFunc(obj, pathZerolog, "Fatal"):
-				report(pass, call, GR004, "zerolog Fatal() exits the process; log at Error and return an error instead")
-			}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
 			return true
-		})
-	}
+		}
+		switch obj := calleeObj(pass.TypesInfo, call); {
+		case isPkgFunc(obj, "os", "Exit"):
+			report(pass, call, GR004, "os.Exit in connector or library code kills every login on the process; return an error instead")
+		// Panic variants aren't reported: they're a logged panic, and plain panics aren't either.
+		case isPkgFunc(obj, "log", "Fatal", "Fatalf", "Fatalln"):
+			report(pass, call, GR004, fmt.Sprintf("log.%s in connector or library code kills the process; return an error instead", obj.Name()))
+		case isPkgFunc(obj, pathZerolog, "Fatal"):
+			report(pass, call, GR004, "zerolog Fatal() exits the process; log at Error and return an error instead")
+		}
+		return true
+	})
 }
 
 // checkCursorBeforeHandled implements GR008.
@@ -378,7 +333,7 @@ func checkSharedState(pass *analysis.Pass, pi *pkgInfo) {
 				}
 			}
 			for _, t := range targets {
-				v := rootPkgVar(info, pass.Pkg, t)
+				v := pi.ownPkgVar(t)
 				if v == nil || reported[v] || !isMutableShared(v.Type()) {
 					continue
 				}
@@ -393,42 +348,10 @@ func checkSharedState(pass *analysis.Pass, pi *pkgInfo) {
 // isOnceCall matches (*sync.Once).Do, sync.OnceFunc, sync.OnceValue and sync.OnceValues. A write in the
 // function they run is a lazy initialisation that happens once, before any reader sees the value.
 func isOnceCall(obj types.Object) bool {
-	f, ok := obj.(*types.Func)
-	if !ok || f.Pkg() == nil || f.Pkg().Path() != "sync" {
-		return false
+	if recv := recvType(obj); recv != nil {
+		return obj.Name() == "Do" && isNamed(recv, "sync", "Once")
 	}
-	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
-		return f.Name() == "Do" && recvTypeName(sig) == "Once"
-	}
-	switch f.Name() {
-	case "OnceFunc", "OnceValue", "OnceValues":
-		return true
-	}
-	return false
-}
-
-func rootPkgVar(info *types.Info, pkg *types.Package, e ast.Expr) *types.Var {
-	for {
-		switch x := unparen(e).(type) {
-		case *ast.Ident:
-			v, ok := info.ObjectOf(x).(*types.Var)
-			if ok && v.Pkg() == pkg && v.Parent() == pkg.Scope() {
-				return v
-			}
-			return nil
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.SelectorExpr:
-			if _, ok := info.Selections[x]; !ok {
-				return nil
-			}
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		default:
-			return nil
-		}
-	}
+	return isPkgFunc(obj, "sync", "OnceFunc", "OnceValue", "OnceValues")
 }
 
 // isMutableShared reports whether t is a map or slice. sync.Map, atomic.Value and the rest synchronise
@@ -476,16 +399,10 @@ func checkCapabilitiesID(pass *analysis.Pass, pi *pkgInfo) {
 	}
 }
 
-// isConditional reports whether n only runs on some calls of fd: it's inside an if, switch, select or
-// loop. A change made on every call gives every result the same features, so one ID still fits.
+// isConditional reports whether n only runs on some calls of fd: it's in a branch or loop, or a function
+// literal. A change made on every call gives every result the same features, so one ID still fits.
 func isConditional(pi *pkgInfo, fd *ast.FuncDecl, n ast.Node) bool {
-	for p := pi.parents[n]; p != nil && p != fd; p = pi.parents[p] {
-		switch p.(type) {
-		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
-			return true
-		}
-	}
-	return false
+	return pi.enclosingFunc(n) != fd || pi.branches(n, func(branch) bool { return true })
 }
 
 // checkLogoutRemote implements GR013.

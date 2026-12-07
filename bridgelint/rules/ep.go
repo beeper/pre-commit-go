@@ -16,14 +16,7 @@ var EPAnalyzer = &analysis.Analyzer{
 
 func runEP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	info := pass.TypesInfo
-	isErrText := func(e ast.Expr) bool {
-		call, ok := unparen(e).(*ast.CallExpr)
-		if !ok || len(call.Args) != 0 {
-			return false
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "Error" && isErrorType(info.TypeOf(sel.X))
-	}
+	isErrText := func(e ast.Expr) bool { return errorText(info, e) != nil }
 	inspectFiles(pass, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.FuncDecl, *ast.FuncLit:
@@ -51,6 +44,18 @@ func runEP(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
 	})
 }
 
+// errorText returns err when e is err.Error() on a value of an error type.
+func errorText(info *types.Info, e ast.Expr) ast.Expr {
+	call, ok := unparen(e).(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return nil
+	}
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && isErrorType(info.TypeOf(sel.X)) {
+		return sel.X
+	}
+	return nil
+}
+
 func checkUntypedHTTPError(pass *analysis.Pass, call *ast.CallExpr) {
 	for _, arg := range call.Args[1:] {
 		if isHTTPResponseStatus(pass.TypesInfo, arg) {
@@ -62,12 +67,7 @@ func checkUntypedHTTPError(pass *analysis.Pass, call *ast.CallExpr) {
 
 // isHTTPResponseStatus matches resp.StatusCode or resp.Status on an HTTP response (net/http or a fork).
 func isHTTPResponseStatus(info *types.Info, e ast.Expr) bool {
-	sel, ok := unparen(e).(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "StatusCode" && sel.Sel.Name != "Status" {
-		return false
-	}
-	selection, ok := info.Selections[sel]
-	return ok && selection.Kind() == types.FieldVal && isHTTPStruct(selection.Recv(), "Response")
+	return isHTTPStruct(fieldRecv(info, e, "StatusCode", "Status"), "Response")
 }
 
 func isDecodeCall(info *types.Info, e ast.Expr) bool {
@@ -75,12 +75,9 @@ func isDecodeCall(info *types.Info, e ast.Expr) bool {
 	if !ok {
 		return false
 	}
-	fn, ok := calleeObj(info, call).(*types.Func)
-	if !ok {
-		return false
-	}
-	if sig, _ := fn.Type().(*types.Signature); sig != nil && sig.Recv() != nil {
-		return fn.Name() == "Decode" && isNamed(sig.Recv().Type(), "encoding/json", "Decoder")
+	fn := calleeObj(info, call)
+	if recv := recvType(fn); recv != nil {
+		return fn.Name() == "Decode" && isNamed(recv, "encoding/json", "Decoder")
 	}
 	return isPkgFunc(fn, "encoding/json", "Unmarshal") || isPkgFunc(fn, "google.golang.org/protobuf/proto", "Unmarshal")
 }

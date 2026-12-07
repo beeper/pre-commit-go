@@ -166,30 +166,22 @@ func (ef *errFlow) summarise(obj *types.Func, fd *ast.FuncDecl, sig *types.Signa
 // returnsStatuses reports whether fd itself returns bridgev2 message statuses or RespErrors (directly,
 // or wrapped with fmt.Errorf), like a message converter does.
 func (ef *errFlow) returnsStatuses(fd *ast.FuncDecl, sig *types.Signature, idx int) bool {
-	found := false
-	inspectFunc(fd.Body, func(n ast.Node) bool {
+	return anyNode(fd.Body, func(n ast.Node) bool {
 		ret, ok := n.(*ast.ReturnStmt)
-		if !ok || found || len(ret.Results) != sig.Results().Len() {
-			return !found
+		if !ok || ef.pi.enclosingFunc(ret) != fd {
+			return false
 		}
-		e := unparen(ret.Results[idx])
-		if call, ok := e.(*ast.CallExpr); ok && isPkgFunc(calleeObj(ef.info, call), "fmt", "Errorf") {
-			for _, arg := range call.Args[1:] {
-				if ef.isStatusExpr(arg) {
-					found = true
-				}
-			}
-			return !found
+		e, _ := returned(ret, sig, idx)
+		if call, ok := unparen(e).(*ast.CallExpr); ok && isPkgFunc(calleeObj(ef.info, call), "fmt", "Errorf") {
+			return slices.ContainsFunc(call.Args[1:], ef.isStatusExpr)
 		}
-		found = ef.isStatusExpr(e)
-		return !found
+		return e != nil && ef.isStatusExpr(e)
 	})
-	return found
 }
 
 func (ef *errFlow) isStatusExpr(e ast.Expr) bool {
 	e = unparen(e)
-	if t := ef.info.TypeOf(e); t != nil && (isNamed(t, pathBridgev2, "MessageStatus") || isRespErrorType(t)) {
+	if isStatusType(ef.info.TypeOf(e)) {
 		return true
 	}
 	v, ok := usedObj(ef.info, e).(*types.Var)

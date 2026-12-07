@@ -49,19 +49,17 @@ func lp009Msg(code, varName string) string {
 }
 
 func lp009Fix(pass *analysis.Pass, pi *pkgInfo, file *ast.File, re *respErr, varName string) (reportOpt, bool) {
-	if !re.rewritable(pi, pass.TypesInfo) || !isNamed(pass.TypesInfo.TypeOf(re.lit), pathBridgev2, "RespError") {
+	if !isNamed(pass.TypesInfo.TypeOf(re.lit), pathBridgev2, "RespError") {
 		return nil, false
 	}
-	bridgeName, ok := importName(file, pathBridgev2)
-	if !ok {
-		return nil, false
-	}
-	text := bridgeName + "." + varName
 	if e, ok := re.fields["Err"]; ok {
 		if msg, ok := constString(pass.TypesInfo, e); !ok || strings.Contains(msg, "%") {
 			return nil, false
 		}
-		text += ".WithMessage(" + nodeText(pass, e) + ")"
+	}
+	text, ok := varText(pass, pi, file, re, pathBridgev2, varName)
+	if !ok {
+		return nil, false
 	}
 	return withFix("Use bridgev2."+varName, analysis.TextEdit{Pos: re.lit.Pos(), End: re.lit.End(), NewText: []byte(text)}), true
 }
@@ -260,19 +258,11 @@ func newKindFlow(pi *pkgInfo) *respFlow {
 
 // ofSource returns the RespErrors one of a value's sources can be that judge reports, and whether
 // everything it can be is one of them.
-func (rf *respFlow) ofSource(s source) ([]ast.Node, bool) {
-	if s.unknown || s.settled || s.zero {
-		return nil, false
+func (rf *respFlow) ofSource(s source) (nodes []ast.Node, all bool) {
+	if !s.settled {
+		rf.fo.follow(s, func(fr *frame, e ast.Expr) { nodes, all = rf.find(fr, e) }, func(fr *frame, call *ast.CallExpr, idx int) { nodes, all = rf.findResult(fr, call, idx) })
 	}
-	done, ok := rf.fo.once(s)
-	if !ok {
-		return nil, false
-	}
-	defer done()
-	if s.call != nil {
-		return rf.findResult(s.fr, s.call, s.idx)
-	}
-	return rf.find(s.fr, s.expr)
+	return nodes, all
 }
 
 // every is ofSource for all of a value's sources. The ones that are nil aren't errors to judge.
@@ -324,8 +314,8 @@ func (rf *respFlow) find(fr *frame, e ast.Expr) ([]ast.Node, bool) {
 		return nil, false
 	}
 	if isPkgVar(v) {
-		if pv := rf.pi.pkgVar(v); pv.init != nil && !pv.changed {
-			return rf.find(rf.pi.frame(nil, fr.depth), pv.init)
+		if init := rf.pi.initOf(v); init != nil {
+			return rf.find(rf.pi.frame(nil, fr.depth), init)
 		}
 		return nil, false
 	}
