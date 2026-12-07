@@ -40,7 +40,7 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	}
 	_, err := c.client.Send(ctx, msg.Content)
 	if err != nil {
-		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send` `MSS006: this package has codeOf`
+		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send; map it to a bridgev2.MessageStatus \(this package has codeOf to tell its errors apart\)`
 	}
 	c.events <- "sent" // want `GR007: HandleMatrixMessage does a channel send`
 	return &bridgev2.MatrixMessageResponse{}, nil
@@ -134,7 +134,7 @@ func (c *Client) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixR
 	case errors.Is(err, context.Canceled):
 		return err
 	case err != nil:
-		return err // want `MSS001: HandleMatrixReaction returns raw error from netlib.Send` `MSS006: this package has codeOf`
+		return err // want `MSS001: HandleMatrixReaction returns raw error from netlib.Send; map it to a bridgev2.MessageStatus \(this package has codeOf to tell its errors apart\)`
 	}
 	_, err = c.client.Send(ctx, "react")
 	if errors.Is(err, context.Canceled) {
@@ -157,4 +157,92 @@ func (n userNotice) Error() string { return string(n) }
 func localNotice(err error) error {
 	notice := userNotice("remove it there first")
 	return bridgev2.WrapErrorInStatus(err).WithMessage(notice.Error()).WithErrorReason(event.MessageStatusUnsupported).WithStatus(event.MessageStatusFail)
+}
+
+type FlowClient struct{ Client }
+
+func (c *FlowClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	var err error
+	switch msg.Content {
+	case "either branch":
+		if len(msg.Content) > 3 {
+			_, err = c.client.Send(ctx, "a")
+		} else {
+			err = mapped(nil)
+		}
+		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send`
+	case "nil after the check":
+		_, err = c.client.Send(ctx, "a")
+		if err != nil {
+			return nil, mapped(err)
+		}
+		return nil, err
+	case "mapped when set":
+		_, err = c.client.Send(ctx, "a")
+		if err != nil {
+			err = mapped(err)
+		}
+		return nil, err
+	case "cleared for one error":
+		_, err = c.client.Send(ctx, "a")
+		if errors.Is(err, errLocalSentinel) {
+			err = nil
+		}
+		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send`
+	case "reassigned under the guard":
+		err = mapped(nil)
+		if errors.Is(err, bridgev2.ErrMediaTooLarge) {
+			_, err = c.client.Send(ctx, "retry")
+			return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send`
+		}
+	case "wrapped under the guard":
+		_, err = c.client.Send(ctx, "a")
+		if errors.Is(err, bridgev2.ErrMediaTooLarge) {
+			return nil, fmt.Errorf("too large: %w", err)
+		}
+	case "another case":
+		err = mapped(nil)
+		return nil, err
+	case "loop":
+		for i := 0; i < 3; i++ {
+			if _, err = c.client.Send(ctx, "a"); err == nil {
+				break
+			}
+		}
+		return nil, err // want `MSS001: HandleMatrixMessage returns raw error from netlib.Send`
+	}
+	return nil, nil
+}
+
+func (c *FlowClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit) (err error) {
+	if _, err = c.client.Send(ctx, "edit"); err != nil {
+		err = mapped(err)
+		return
+	}
+	_, err = c.client.Send(ctx, "again")
+	return // want `MSS001: HandleMatrixEdit returns raw error from netlib.Send`
+}
+
+func (c *FlowClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (err error) {
+	defer func() {
+		switch {
+		case err == nil:
+		case errors.Is(err, errLocalSentinel):
+			err = mapped(err)
+		default:
+			err = bridgev2.WrapErrorInStatus(err).WithMessage("failed")
+		}
+	}()
+	_, err = c.client.Send(ctx, "react")
+	return err
+}
+
+func (c *FlowClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) (err error) {
+	defer func() {
+		if errors.Is(err, errLocalSentinel) {
+			err = mapped(err)
+		}
+	}()
+	_, err = c.client.Send(ctx, "remove")
+	return err // want `MSS001: HandleMatrixMessageRemove returns raw error from netlib.Send`
 }

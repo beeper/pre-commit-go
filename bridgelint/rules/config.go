@@ -25,7 +25,8 @@ type Config struct {
 	StatusMappers []string `yaml:"status_mappers"`
 	// LoginMappers are functions that turn errors into RespErrors (LP001).
 	LoginMappers []string `yaml:"login_mappers"`
-	// Classifiers are functions that extract a typed code from an error (MSS006).
+	// Classifiers are functions that extract a typed code from an error, named in MSS001 when a handler
+	// returns network errors without using one.
 	Classifiers []string `yaml:"classifiers"`
 	// AuthErrors are the library's rejected-session sentinels, bare or package-qualified (BS010, BS011).
 	AuthErrors []string `yaml:"auth_errors"`

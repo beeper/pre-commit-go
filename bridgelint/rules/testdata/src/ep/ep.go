@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/status"
 )
 
 var _ = bridgev2.ErrNotLoggedIn
@@ -43,7 +42,3 @@ func sameError(err, last error, seen map[string]bool, text string) bool {
 
 // Declared without a body, like cgo's generated stubs and assembly functions.
 func noBody()
-
-func joined(a, b error) status.BridgeState {
-	return status.BridgeState{StateEvent: status.StateUnknownError, Error: "ex-x", Message: errors.Join(a, b).Error()} // want `EP003: errors.Join text used as a user-facing message`
-}

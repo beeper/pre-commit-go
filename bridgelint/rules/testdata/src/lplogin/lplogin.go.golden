@@ -106,8 +106,42 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 		return nil, bridgev2.WrapRespErrManual(errUpstreamOther, "FI.MAU.EX.GONE", http.StatusNotFound) // want `LP011: SubmitUserInput can return a 404 RespError`
 	case "shared":
 		return nil, bridgev2.ErrLoginTimedOut
+	case "branches":
+		err := notFound("No such user")
+		if input["username"] == "" {
+			err = ErrUserNotFound
+		}
+		return nil, err // want `LP011: SubmitUserInput can return a 404 RespError`
+	case "message":
+		mapped := mautrix.MNotFound.WithMessage("No such user")
+		mapped = mapped.WithMessage("No such account")
+		return nil, mapped // want `LP011: SubmitUserInput can return a 404 RespError`
+	case "restatused":
+		mapped := mautrix.MNotFound.WithMessage("No such user")
+		mapped = mapped.WithStatus(http.StatusBadRequest)
+		return nil, mapped
+	case "tuple":
+		return p.fail() // want `LP011: SubmitUserInput can return a 404 RespError \(from lplogin.go:\d+\)`
+	case "param":
+		return nil, passOn(ErrUserNotFound) // want `LP011: SubmitUserInput can return a 404 RespError \(from lplogin.go:\d+\)`
+	case "param other":
+		return nil, passOn(ErrNotFoundOK)
+	case "literal":
+		return nil, bridgev2.RespError{ErrCode: "M_NOT_FOUND", Err: "No such user"} // want `LP005: RespError literal without StatusCode is sent as 500; set the status`
+	case "literal 404":
+		return nil, bridgev2.RespError{ErrCode: "M_NOT_FOUND", Err: "No such user", StatusCode: http.StatusNotFound} // want `LP011: SubmitUserInput can return a 404 RespError`
+	case "literal 400":
+		return nil, bridgev2.RespError(mautrix.MNotFound.WithMessage("No such user").WithStatus(http.StatusBadRequest)) // want `LP007: RespError literal for M_NOT_FOUND`
 	}
 	return nil, nil
+}
+
+func (p *PasswordLogin) fail() (*bridgev2.LoginStep, error) {
+	return nil, ErrUserNotFound
+}
+
+func passOn(err error) error {
+	return err
 }
 
 type Client struct{}

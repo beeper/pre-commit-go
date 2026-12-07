@@ -16,7 +16,7 @@ func (c *CodeLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) { re
 
 func (c *CodeLogin) Cancel() {}
 
-func (c *CodeLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) { // want SubmitUserInput:".*"
+func (c *CodeLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
 	re := bridgev2.RespError{ErrCode: "FI.MAU.EX.BAD_CODE", Err: "Wrong code", StatusCode: http.StatusBadRequest}
 	re.LoginErrorKind = mautrix.LoginErrorKindUserInput
 	return nil, re

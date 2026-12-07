@@ -49,7 +49,6 @@ var (
 	MSS003 = rule("MSS003", SeverityWarning, "raw error text shown to the user")
 	MSS004 = rule("MSS004", SeverityWarning, "certainty that doesn't match the code path")
 	MSS005 = rule("MSS005", SeverityInfo, "reason missing on a classified failure")
-	MSS006 = rule("MSS006", SeverityWarning, "the bridge has an error classifier but the handler doesn't use it")
 
 	BS001 = rule("BS001", SeverityInfo, "explicit RELOGIN is redundant")
 	BS002 = rule("BS002", SeverityWarning, "restriction or ban sent with the wrong state or action")
@@ -77,7 +76,6 @@ var (
 
 	EP001 = rule("EP001", SeverityError, "matching errors by string")
 	EP002 = rule("EP002", SeverityWarning, "library error without a typed status")
-	EP003 = rule("EP003", SeverityInfo, "errors.Join in a user-facing path")
 	EP004 = rule("EP004", SeverityWarning, "decode error dropped without a trace")
 
 	GR001 = rule("GR001", SeverityWarning, "response body not closed")
@@ -108,8 +106,9 @@ func SplitCategory(cat string) (id string, sev Severity) {
 var ignoreRegex = regexp.MustCompile(`^//\s*bridgelint:ignore\b(.*)$`)
 
 type ignoreEntry struct {
-	rules  map[string]struct{}
-	reason string
+	comment *ast.Comment
+	rules   map[string]struct{}
+	reason  string
 }
 
 type passState struct {
@@ -121,29 +120,27 @@ type passState struct {
 var passStates sync.Map // *analysis.Pass -> *passState
 
 func stateFor(pass *analysis.Pass) *passState {
-	if st, ok := passStates.Load(pass); ok {
-		return st.(*passState)
-	}
-	st := &passState{ignores: map[string]map[int]*ignoreEntry{}}
-	var dir string
-	for _, f := range pass.Files {
-		name := pass.Fset.File(f.Pos()).Name()
-		if dir == "" {
-			dir = filepath.Dir(name)
-		}
-		lines := map[int]*ignoreEntry{}
-		for _, cg := range f.Comments {
-			for _, c := range cg.List {
-				if entry := parseIgnore(c.Text); entry != nil {
-					lines[pass.Fset.Position(c.Pos()).Line] = entry
+	return loadOrBuild(&passStates, pass, func() *passState {
+		st := &passState{ignores: map[string]map[int]*ignoreEntry{}}
+		var dir string
+		for _, f := range pass.Files {
+			name := pass.Fset.File(f.Pos()).Name()
+			if dir == "" {
+				dir = filepath.Dir(name)
+			}
+			lines := map[int]*ignoreEntry{}
+			for _, cg := range f.Comments {
+				for _, c := range cg.List {
+					if entry := parseIgnore(c); entry != nil {
+						lines[pass.Fset.Position(c.Pos()).Line] = entry
+					}
 				}
 			}
+			st.ignores[name] = lines
 		}
-		st.ignores[name] = lines
-	}
-	st.cfg, st.cfgErr = LoadConfig(dir)
-	actual, _ := passStates.LoadOrStore(pass, st)
-	return actual.(*passState)
+		st.cfg, st.cfgErr = LoadConfig(dir)
+		return st
+	})
 }
 
 func (st *passState) ignored(pos token.Position, id string) bool {
@@ -216,13 +213,13 @@ func reportRange(pass *analysis.Pass, pos, end token.Pos, id string, msg string,
 
 // parseIgnore reads a //bridgelint:ignore directive: the rule IDs it suppresses, then the reason. It
 // returns nil for any other comment.
-func parseIgnore(text string) *ignoreEntry {
-	m := ignoreRegex.FindStringSubmatch(text)
+func parseIgnore(c *ast.Comment) *ignoreEntry {
+	m := ignoreRegex.FindStringSubmatch(c.Text)
 	if m == nil {
 		return nil
 	}
 	fields := strings.Fields(m[1])
-	entry := &ignoreEntry{rules: map[string]struct{}{}}
+	entry := &ignoreEntry{comment: c, rules: map[string]struct{}{}}
 	for i, field := range fields {
 		if _, ok := Rules[field]; ok || field == "all" {
 			entry.rules[field] = struct{}{}
@@ -237,30 +234,16 @@ func parseIgnore(text string) *ignoreEntry {
 var BLAnalyzer = &analysis.Analyzer{
 	Name: "bl",
 	Doc:  "suppression hygiene (BL000): every bridgelint:ignore names the rules it suppresses and why",
-	Run:  runBL,
+	Run:  checks(runBL),
 }
 
-func runBL(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	checkIgnores(pass)
-	return nil, nil
-}
-
-func checkIgnores(pass *analysis.Pass) {
-	for _, f := range pass.Files {
-		for _, cg := range f.Comments {
-			for _, c := range cg.List {
-				entry := parseIgnore(c.Text)
-				if entry == nil {
-					continue
-				}
-				if len(entry.rules) == 0 {
-					report(pass, c, BL000, "bridgelint:ignore must name the rules it suppresses, then a reason")
-				} else if entry.reason == "" {
-					report(pass, c, BL000, "bridgelint:ignore needs a reason after the rule IDs")
-				}
+func runBL(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	for _, lines := range stateFor(pass).ignores {
+		for _, entry := range lines {
+			if len(entry.rules) == 0 {
+				report(pass, entry.comment, BL000, "bridgelint:ignore must name the rules it suppresses, then a reason")
+			} else if entry.reason == "" {
+				report(pass, entry.comment, BL000, "bridgelint:ignore needs a reason after the rule IDs")
 			}
 		}
 	}

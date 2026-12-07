@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,10 +18,11 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -90,8 +92,7 @@ func main() {
 		rules.MautrixVersion = os.Getenv(envMautrixVersion)
 		if os.Args[1] == "-V=full" {
 			if err := printToolID(); err != nil {
-				fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
-				os.Exit(2)
+				os.Exit(fail(err))
 			}
 			return
 		}
@@ -152,14 +153,17 @@ func printToolID() error {
 // module, since each package resolves the nearest one above it.
 func configID(configAbs, mautrix string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "mautrix=%s\n", mautrix)
-	if configAbs != "" {
-		fmt.Fprintf(h, "config=%s\n", configAbs)
-		data, err := os.ReadFile(configAbs)
+	hashFile := func(label, name, path string) {
+		fmt.Fprintf(h, "%s=%s\n", label, name)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			fmt.Fprintf(h, "unreadable=%v\n", err)
 		}
 		h.Write(data)
+	}
+	fmt.Fprintf(h, "mautrix=%s\n", mautrix)
+	if configAbs != "" {
+		hashFile("config", configAbs, configAbs)
 	}
 	root := moduleRoot()
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -179,12 +183,7 @@ func configID(configAbs, mautrix string) string {
 		if relErr != nil {
 			rel = path
 		}
-		fmt.Fprintf(h, "file=%s\n", filepath.ToSlash(rel))
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			fmt.Fprintf(h, "unreadable=%v\n", readErr)
-		}
-		h.Write(data)
+		hashFile("file", filepath.ToSlash(rel), path)
 		return nil
 	})
 	return hex.EncodeToString(h.Sum(nil))
@@ -247,28 +246,27 @@ func mautrixVersion() string {
 }
 
 func printRules() {
-	ids := make([]string, 0, len(rules.Rules))
-	for id := range rules.Rules {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	for _, id := range slices.Sorted(maps.Keys(rules.Rules)) {
 		r := rules.Rules[id]
 		fmt.Printf("%-7s %-8s %s\n", r.ID, r.Severity, r.Title)
 	}
 }
 
+// fail prints err and returns the exit status for a run that couldn't finish.
+func fail(err error) int {
+	fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
+	return 2
+}
+
 func run(patterns []string) int {
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
-		return 2
+		return fail(err)
 	}
 	configAbs := *configPath
 	if configAbs != "" {
 		if configAbs, err = filepath.Abs(configAbs); err != nil {
-			fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
-			return 2
+			return fail(err)
 		}
 	}
 	mautrix := mautrixVersion()
@@ -294,21 +292,8 @@ func run(patterns []string) int {
 		}
 		return 2
 	}
-	sort.Slice(findings, func(i, j int) bool {
-		a, b := findings[i], findings[j]
-		if a.pos.Filename != b.pos.Filename {
-			return a.pos.Filename < b.pos.Filename
-		}
-		if a.pos.Line != b.pos.Line {
-			return a.pos.Line < b.pos.Line
-		}
-		if a.pos.Column != b.pos.Column {
-			return a.pos.Column < b.pos.Column
-		}
-		if a.rule != b.rule {
-			return a.rule < b.rule
-		}
-		return a.message < b.message
+	slices.SortFunc(findings, func(a, b finding) int {
+		return cmp.Or(cmp.Compare(a.pos.Filename, b.pos.Filename), cmp.Compare(a.pos.Line, b.pos.Line), cmp.Compare(a.pos.Column, b.pos.Column), cmp.Compare(a.rule, b.rule), cmp.Compare(a.message, b.message))
 	})
 
 	if *writeBaseline {
@@ -317,8 +302,7 @@ func run(patterns []string) int {
 			return 2
 		}
 		if err := saveBaseline(*baselinePath, moduleRoot(), findings); err != nil {
-			fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
-			return 2
+			return fail(err)
 		}
 		fmt.Printf("bridgelint: wrote %d findings to %s\n", len(findings), *baselinePath)
 		return 0
@@ -326,8 +310,7 @@ func run(patterns []string) int {
 	if *baselinePath != "" {
 		findings, err = filterBaseline(*baselinePath, moduleRoot(), findings)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "bridgelint: %v\n", err)
-			return 2
+			return fail(err)
 		}
 	}
 
@@ -343,8 +326,7 @@ func run(patterns []string) int {
 	}
 	if *applyFixes {
 		if err := fix(shown); err != nil {
-			fmt.Fprintf(os.Stderr, "bridgelint: applying fixes: %v\n", err)
-			return 2
+			return fail(fmt.Errorf("applying fixes: %w", err))
 		}
 	}
 	if len(shown) > 0 {
@@ -421,16 +403,13 @@ func parseVetJSON(r io.Reader) ([]finding, []string, error) {
 // parsePosn parses "file:line:col".
 func parsePosn(s string) token.Position {
 	var pos token.Position
-	rest := s
-	if i := strings.LastIndexByte(rest, ':'); i >= 0 {
-		pos.Column, _ = strconv.Atoi(rest[i+1:])
-		rest = rest[:i]
+	for _, field := range []*int{&pos.Column, &pos.Line} {
+		if i := strings.LastIndexByte(s, ':'); i >= 0 {
+			*field, _ = strconv.Atoi(s[i+1:])
+			s = s[:i]
+		}
 	}
-	if i := strings.LastIndexByte(rest, ':'); i >= 0 {
-		pos.Line, _ = strconv.Atoi(rest[i+1:])
-		rest = rest[:i]
-	}
-	pos.Filename = rest
+	pos.Filename = s
 	return pos
 }
 
@@ -560,14 +539,7 @@ func fix(findings []finding) error {
 			continue
 		}
 		edits := f.fixes[0].Edits
-		ok := true
-		for _, e := range edits {
-			if overlaps(e) {
-				ok = false
-				break
-			}
-		}
-		if !ok {
+		if slices.ContainsFunc(edits, overlaps) {
 			continue
 		}
 		for _, e := range edits {
@@ -575,18 +547,13 @@ func fix(findings []finding) error {
 			byFile[e.Filename] = append(byFile[e.Filename], e)
 		}
 	}
-	names := make([]string, 0, len(byFile))
-	for name := range byFile {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(byFile)) {
 		edits := byFile[name]
 		data, err := os.ReadFile(name)
 		if err != nil {
 			return err
 		}
-		sort.Slice(edits, func(i, j int) bool { return edits[i].Start > edits[j].Start })
+		slices.SortFunc(edits, func(a, b textEdit) int { return cmp.Compare(b.Start, a.Start) })
 		for _, e := range edits {
 			data = append(data[:e.Start:e.Start], append([]byte(e.New), data[e.End:]...)...)
 		}

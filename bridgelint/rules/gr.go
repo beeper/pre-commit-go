@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -14,7 +15,7 @@ import (
 var GRAnalyzer = &analysis.Analyzer{
 	Name: "gr",
 	Doc:  "general reliability rules (GR001-GR013) found repeatedly in bridge audits",
-	Run:  runGR,
+	Run:  checks(runGR),
 }
 
 var (
@@ -22,29 +23,19 @@ var (
 	stopNameRegex    = regexp.MustCompile(`(?i)disconnect|stop|close|cancel|shutdown`)
 )
 
-func runGR(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
+func runGR(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	for _, fd := range pi.declsInOrder() {
+		if isTestFile(pass, fd) {
 			continue
 		}
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			checkBodyClose(pass, fd)
-			checkRetryBody(pass, fd)
-			if pi.isBridge {
-				checkCursorBeforeHandled(pass, fd)
-			}
+		checkBodyClose(pass, fd)
+		checkRetryBody(pass, fd)
+		checkExits(pass, fd)
+		if pi.isBridge {
+			checkCursorBeforeHandled(pass, fd)
 		}
-		checkHTTPWithoutCtx(pass, f)
-		checkExits(pass, pi, f)
 	}
+	checkHTTPWithoutCtx(pass)
 	if pi.isBridge {
 		checkSharedState(pass, pi)
 		checkCapabilitiesID(pass, pi)
@@ -53,7 +44,6 @@ func runGR(pass *analysis.Pass) (any, error) {
 			checkLogoutRemote(pass, pi)
 		}
 	}
-	return nil, nil
 }
 
 func isHTTPResponse(t types.Type) bool {
@@ -94,80 +84,50 @@ func checkBodyClose(pass *analysis.Pass, fd *ast.FuncDecl) {
 		return true
 	})
 	for _, rv := range vars {
-		closed, escapes := false, false
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
+		// The response is passed on when it, or its body, is an argument, a result, a value assigned or part
+		// of a literal.
+		passed := func(e ast.Expr) bool {
+			if kv, ok := e.(*ast.KeyValueExpr); ok {
+				e = kv.Value
+			}
+			return refersTo(info, e, rv.obj, "Body")
+		}
+		handled := anyNode(fd.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.SelectorExpr:
-				if inner, ok := x.X.(*ast.SelectorExpr); ok && x.Sel.Name == "Close" && inner.Sel.Name == "Body" {
-					if id, ok := inner.X.(*ast.Ident); ok && info.ObjectOf(id) == rv.obj {
-						closed = true
-					}
-				}
+				inner, ok := x.X.(*ast.SelectorExpr)
+				return ok && x.Sel.Name == "Close" && inner.Sel.Name == "Body" && identOf(inner.X) != nil && info.ObjectOf(identOf(inner.X)) == rv.obj
 			case *ast.CallExpr:
-				for _, arg := range x.Args {
-					if usesObjDirectly(info, arg, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Args, passed)
 			case *ast.ReturnStmt:
-				for _, r := range x.Results {
-					if usesObjDirectly(info, r, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Results, passed)
 			case *ast.AssignStmt:
-				if x != rv.node {
-					for _, r := range x.Rhs {
-						if usesObjDirectly(info, r, rv.obj) {
-							escapes = true
-						}
-					}
-				}
+				return x != rv.node && slices.ContainsFunc(x.Rhs, passed)
 			case *ast.CompositeLit:
-				for _, elt := range x.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						elt = kv.Value
-					}
-					if usesObjDirectly(info, elt, rv.obj) {
-						escapes = true
-					}
-				}
+				return slices.ContainsFunc(x.Elts, passed)
 			}
-			return true
+			return false
 		})
-		if !closed && !escapes {
+		if !handled {
 			report(pass, rv.node, GR001, fmt.Sprintf("%s.Body is never closed; add defer %s.Body.Close() after the error check", rv.obj.Name(), rv.obj.Name()))
 		}
 	}
 }
 
-func usesObjDirectly(info *types.Info, e ast.Expr, obj types.Object) bool {
-	e = unparen(e)
-	if u, ok := e.(*ast.UnaryExpr); ok {
-		e = u.X
-	}
-	if sel, ok := e.(*ast.SelectorExpr); ok && sel.Sel.Name == "Body" {
-		e = sel.X
-	}
-	id, ok := e.(*ast.Ident)
-	return ok && info.ObjectOf(id) == obj
-}
-
 // checkHTTPWithoutCtx implements GR002.
-func checkHTTPWithoutCtx(pass *analysis.Pass, f *ast.File) {
-	info := pass.TypesInfo
-	ast.Inspect(f, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			obj := calleeObj(info, x)
-			if isPkgFunc(obj, "net/http", "Get", "Post", "Head", "PostForm") {
-				if _, isFunc := obj.(*types.Func); isFunc && recvType(obj) == nil {
-					report(pass, x, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
-				}
+func checkHTTPWithoutCtx(pass *analysis.Pass) {
+	inspectFiles(pass, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch obj := calleeObj(pass.TypesInfo, call); {
+		case isPkgFunc(obj, "net/http", httpHelpers...) && recvType(obj) == nil:
+			if _, isFunc := obj.(*types.Func); isFunc {
+				report(pass, call, GR002, fmt.Sprintf("http.%s uses DefaultClient with no context or timeout; build the request with http.NewRequestWithContext and a client that has a Timeout", obj.Name()))
 			}
-			if isPkgFunc(obj, "net/http", "NewRequest") {
-				report(pass, x, GR002, "http.NewRequest has no context, so the request can't be cancelled; use http.NewRequestWithContext")
-			}
+		case isPkgFunc(obj, "net/http", "NewRequest"):
+			report(pass, call, GR002, "http.NewRequest has no context, so the request can't be cancelled; use http.NewRequestWithContext")
 		}
 		return true
 	})
@@ -197,7 +157,7 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 			return true
 		}
 		body := unparen(call.Args[bodyIdx])
-		if id, ok := body.(*ast.Ident); ok && id.Name == "nil" {
+		if isNilIdent(info, body) {
 			return true
 		}
 		if sel, ok := body.(*ast.SelectorExpr); ok && sel.Sel.Name == "NoBody" {
@@ -216,129 +176,113 @@ func checkRetryBody(pass *analysis.Pass, fd *ast.FuncDecl) {
 	if setsGetBody(info, fd) {
 		return
 	}
+	// The request is re-sent when a Do can run again without it being built again in between.
+	ff := infoFor(pass).flow(fd)
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
-		var loopBody *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			loopBody = x.Body
-		case *ast.RangeStmt:
-			loopBody = x.Body
-		default:
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
 			return true
 		}
-		ast.Inspect(loopBody, func(m ast.Node) bool {
-			call, ok := m.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			obj := calleeObj(info, call)
-			if obj == nil || obj.Name() != "Do" || len(call.Args) != 1 {
-				return true
-			}
-			id, ok := unparen(call.Args[0]).(*ast.Ident)
-			if !ok {
-				return true
-			}
-			v := info.ObjectOf(id)
-			def, ok := bodyReqs[v]
-			if !ok || containsNode(loopBody, def) {
-				return true
-			}
-			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		if obj := calleeObj(info, call); obj == nil || obj.Name() != "Do" {
 			return true
+		}
+		id := identOf(call.Args[0])
+		if id == nil || bodyReqs[info.ObjectOf(id)] == nil {
+			return true
+		}
+		at, ok := ff.pointOf(call)
+		if !ok {
+			return true
+		}
+		req, send := map[types.Object]bool{info.ObjectOf(id): true}, at.block.Nodes[at.index]
+		again := ff.after(at, func(n ast.Node) flowStep {
+			switch {
+			case ff.assigns(n, req):
+				return flowStop
+			case n == send:
+				return flowFound
+			}
+			return flowNext
 		})
-		return false
+		if again {
+			report(pass, call, GR003, fmt.Sprintf("%s is built once with a body and re-sent in a loop; the body is empty on retries. Rebuild the request per attempt or set GetBody", id.Name))
+		}
+		return true
 	})
 }
 
 // setsGetBody reports whether fd sets Request.GetBody, which lets the body be replayed on a retry.
 func setsGetBody(info *types.Info, fd *ast.FuncDecl) bool {
-	found := false
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+	return anyNode(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if sel, ok := info.Selections[x]; ok && x.Sel.Name == "GetBody" && sel.Kind() == types.FieldVal && isHTTPStruct(sel.Recv(), "Request") {
-				found = true
-			}
+			return isHTTPStruct(fieldRecv(info, x, "GetBody"), "Request")
 		case *ast.CompositeLit:
-			if !isHTTPStruct(info.TypeOf(x), "Request") {
-				return true
-			}
-			for _, elt := range x.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "GetBody" {
-						found = true
-					}
-				}
-			}
+			_, ok := litField(x, "GetBody")
+			return ok && isHTTPStruct(info.TypeOf(x), "Request")
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
 // checkExits implements GR004.
-func checkExits(pass *analysis.Pass, pi *pkgInfo, f *ast.File) {
-	if pass.Pkg.Name() == "main" {
+func checkExits(pass *analysis.Pass, fd *ast.FuncDecl) {
+	if pass.Pkg.Name() == "main" || (fd.Recv == nil && fd.Name.Name == "init") || strings.HasPrefix(fd.Name.Name, "Must") || strings.HasPrefix(fd.Name.Name, "must") {
 		return
 	}
-	info := pass.TypesInfo
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil || (fd.Recv == nil && fd.Name.Name == "init") || strings.HasPrefix(fd.Name.Name, "Must") || strings.HasPrefix(fd.Name.Name, "must") {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			obj := calleeObj(info, call)
-			switch {
-			case isPkgFunc(obj, "os", "Exit"):
-				report(pass, call, GR004, "os.Exit in connector or library code kills every login on the process; return an error instead")
-			// Panic variants aren't reported: they're a logged panic, and plain panics aren't either.
-			case isPkgFunc(obj, "log", "Fatal", "Fatalf", "Fatalln"):
-				report(pass, call, GR004, fmt.Sprintf("log.%s in connector or library code kills the process; return an error instead", obj.Name()))
-			case isPkgFunc(obj, pathZerolog, "Fatal"):
-				report(pass, call, GR004, "zerolog Fatal() exits the process; log at Error and return an error instead")
-			}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
 			return true
-		})
-	}
+		}
+		switch obj := calleeObj(pass.TypesInfo, call); {
+		case isPkgFunc(obj, "os", "Exit"):
+			report(pass, call, GR004, "os.Exit in connector or library code kills every login on the process; return an error instead")
+		// Panic variants aren't reported: they're a logged panic, and plain panics aren't either.
+		case isPkgFunc(obj, "log", "Fatal", "Fatalf", "Fatalln"):
+			report(pass, call, GR004, fmt.Sprintf("log.%s in connector or library code kills the process; return an error instead", obj.Name()))
+		case isPkgFunc(obj, pathZerolog, "Fatal"):
+			report(pass, call, GR004, "zerolog Fatal() exits the process; log at Error and return an error instead")
+		}
+		return true
+	})
 }
 
 // checkCursorBeforeHandled implements GR008.
 func checkCursorBeforeHandled(pass *analysis.Pass, fd *ast.FuncDecl) {
-	var queueLoopEnd token.Pos
+	var loops []ast.Stmt
 	inspectFunc(fd.Body, func(n ast.Node) bool {
-		var body *ast.BlockStmt
-		switch x := n.(type) {
-		case *ast.ForStmt:
-			body = x.Body
-		case *ast.RangeStmt:
-			body = x.Body
-		default:
-			return true
-		}
-		found := false
-		ast.Inspect(body, func(m ast.Node) bool {
-			if call, ok := m.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent") {
-				found = true
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			queues := anyNode(n, func(m ast.Node) bool {
+				call, ok := m.(*ast.CallExpr)
+				return ok && isPkgFunc(calleeObj(pass.TypesInfo, call), pathBridgev2, "QueueRemoteEvent")
+			})
+			if queues {
+				loops = append(loops, n.(ast.Stmt))
 			}
-			return !found
-		})
-		if found && n.End() > queueLoopEnd {
-			queueLoopEnd = n.End()
 		}
 		return true
 	})
-	if queueLoopEnd == token.NoPos {
+	if len(loops) == 0 {
 		return
+	}
+	ff := infoFor(pass).flow(fd)
+	// afterLoop reports whether as can run once one of the loops has finished queueing.
+	afterLoop := func(as ast.Node) bool {
+		return slices.ContainsFunc(loops, func(loop ast.Stmt) bool {
+			exit, ok := ff.loopExit(loop)
+			return ok && !containsNode(loop, as) && ff.after(exit, func(n ast.Node) flowStep {
+				if n == as {
+					return flowFound
+				}
+				return flowNext
+			})
+		})
 	}
 	inspectFunc(fd.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Pos() < queueLoopEnd {
+		if !ok || !afterLoop(as) {
 			return true
 		}
 		for _, lhs := range as.Lhs {
@@ -389,7 +333,7 @@ func checkSharedState(pass *analysis.Pass, pi *pkgInfo) {
 				}
 			}
 			for _, t := range targets {
-				v := rootPkgVar(info, pass.Pkg, t)
+				v := pi.ownPkgVar(t)
 				if v == nil || reported[v] || !isMutableShared(v.Type()) {
 					continue
 				}
@@ -404,42 +348,10 @@ func checkSharedState(pass *analysis.Pass, pi *pkgInfo) {
 // isOnceCall matches (*sync.Once).Do, sync.OnceFunc, sync.OnceValue and sync.OnceValues. A write in the
 // function they run is a lazy initialisation that happens once, before any reader sees the value.
 func isOnceCall(obj types.Object) bool {
-	f, ok := obj.(*types.Func)
-	if !ok || f.Pkg() == nil || f.Pkg().Path() != "sync" {
-		return false
+	if recv := recvType(obj); recv != nil {
+		return obj.Name() == "Do" && isNamed(recv, "sync", "Once")
 	}
-	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
-		return f.Name() == "Do" && recvTypeName(sig) == "Once"
-	}
-	switch f.Name() {
-	case "OnceFunc", "OnceValue", "OnceValues":
-		return true
-	}
-	return false
-}
-
-func rootPkgVar(info *types.Info, pkg *types.Package, e ast.Expr) *types.Var {
-	for {
-		switch x := unparen(e).(type) {
-		case *ast.Ident:
-			v, ok := info.ObjectOf(x).(*types.Var)
-			if ok && v.Pkg() == pkg && v.Parent() == pkg.Scope() {
-				return v
-			}
-			return nil
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.SelectorExpr:
-			if _, ok := info.Selections[x]; !ok {
-				return nil
-			}
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		default:
-			return nil
-		}
-	}
+	return isPkgFunc(obj, "sync", "OnceFunc", "OnceValue", "OnceValues")
 }
 
 // isMutableShared reports whether t is a map or slice. sync.Map, atomic.Value and the rest synchronise
@@ -487,16 +399,10 @@ func checkCapabilitiesID(pass *analysis.Pass, pi *pkgInfo) {
 	}
 }
 
-// isConditional reports whether n only runs on some calls of fd: it's inside an if, switch, select or
-// loop. A change made on every call gives every result the same features, so one ID still fits.
+// isConditional reports whether n only runs on some calls of fd: it's in a branch or loop, or a function
+// literal. A change made on every call gives every result the same features, so one ID still fits.
 func isConditional(pi *pkgInfo, fd *ast.FuncDecl, n ast.Node) bool {
-	for p := pi.parents[n]; p != nil && p != fd; p = pi.parents[p] {
-		switch p.(type) {
-		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
-			return true
-		}
-	}
-	return false
+	return pi.enclosingFunc(n) != fd || pi.branches(n, func(branch) bool { return true })
 }
 
 // checkLogoutRemote implements GR013.
@@ -505,36 +411,17 @@ func checkLogoutRemote(pass *analysis.Pass, pi *pkgInfo) {
 		if scope&ScopeLifecycle == 0 || fd.Name.Name != "LogoutRemote" {
 			continue
 		}
-		if !callsMatching(pass, pi, fd.Body, stopNameRegex, 1) {
+		stops := func(call *ast.CallExpr) bool {
+			switch fun := unparen(call.Fun).(type) {
+			case *ast.Ident:
+				return stopNameRegex.MatchString(fun.Name)
+			case *ast.SelectorExpr:
+				return stopNameRegex.MatchString(fun.Sel.Name)
+			}
+			return false
+		}
+		if !pi.calls(fd.Body, 1, stops) {
 			report(pass, fd.Name, GR013, "LogoutRemote doesn't disconnect the client, so its loops keep running after logout")
 		}
 	}
-}
-
-func callsMatching(pass *analysis.Pass, pi *pkgInfo, body ast.Node, re *regexp.Regexp, depth int) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || found {
-			return !found
-		}
-		var name string
-		switch fun := unparen(call.Fun).(type) {
-		case *ast.Ident:
-			name = fun.Name
-		case *ast.SelectorExpr:
-			name = fun.Sel.Name
-		}
-		if re.MatchString(name) {
-			found = true
-			return false
-		}
-		if depth > 0 {
-			if fd := pi.declOf(call); fd != nil && callsMatching(pass, pi, fd.Body, re, depth-1) {
-				found = true
-			}
-		}
-		return !found
-	})
-	return found
 }

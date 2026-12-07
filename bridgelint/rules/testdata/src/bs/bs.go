@@ -230,3 +230,26 @@ func (c *Client) multiLine() {
 		Message:    "temporarily banned",
 	})
 }
+
+// A field set through the variable belongs to the literal it holds then, not to every literal the
+// variable is given.
+func (c *Client) oneVariable(suspended bool) {
+	var state status.BridgeState
+	if suspended {
+		state = status.BridgeState{StateEvent: status.StateBadCredentials, Error: "ex-account-suspended", Message: "suspended"} // want `BS002: "ex-account-suspended" looks like a restriction`
+	} else {
+		state = status.BridgeState{StateEvent: status.StateBadCredentials, Error: "ex-checkpoint", Message: "checkpoint"}
+		state.UserAction = status.UserActionRestart
+	}
+	c.UserLogin.BridgeState.Send(state)
+}
+
+// A status that's checked and then read again says nothing about the new value.
+func (c *Client) staleAuthCheck(ctx context.Context, statusCode int) {
+	if statusCode == 401 {
+		statusCode = c.client.Retry(ctx)
+		if statusCode != 200 {
+			c.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateTransientDisconnect, Error: "ex-retry-failed", Message: "retry failed"})
+		}
+	}
+}

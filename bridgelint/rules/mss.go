@@ -5,7 +5,7 @@ import (
 	"go/ast"
 	"go/types"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -13,11 +13,10 @@ import (
 
 var MSSAnalyzer = &analysis.Analyzer{
 	Name: "mss",
-	Doc:  "message status rules (MSS001-MSS006): Matrix handlers must return truthful, human message statuses",
-	Run:  runMSS,
+	Doc:  "message status rules (MSS001-MSS005): Matrix handlers must return truthful, human message statuses",
+	Run:  checks(runMSS),
 
-	Requires:  []*analysis.Analyzer{NetAnalyzer},
-	FactTypes: []analysis.Fact{new(mssErrFact)},
+	Requires: []*analysis.Analyzer{NetAnalyzer, ErrAnalyzer},
 }
 
 // classifierNameRegex matches names with Code, Kind, Class, Reason or Status as a camelCase word, so
@@ -37,18 +36,10 @@ var errorOnlyLogged = map[string]bool{
 	"HandleMatrixViewingChat": true,
 }
 
-func runMSS(pass *analysis.Pass) (any, error) {
-	if len(pass.Files) == 0 {
-		return nil, nil
-	}
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	pi := infoFor(pass)
-	cfg := ConfigFor(pass)
-	ef := newErrFlow(pass, pi, cfg, cfg.StatusMappers).withFacts(pass, newMSSFact)
+func runMSS(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	ef := errFlowFor(pass, readStatus)
 	if !pi.isBridge {
-		return nil, nil
+		return
 	}
 	classifiers := findClassifiers(pi, cfg)
 
@@ -61,9 +52,15 @@ func runMSS(pass *analysis.Pass) (any, error) {
 			checkBlockingSends(pass, fd)
 			continue
 		}
-		usesClassifier := callsAny(pass, pi, fd.Body, classifiers, 2)
-		var firstRaw ast.Node
-		ef.returnedErrors(fd, idx, func(ret *ast.ReturnStmt, o errOrigin) {
+		hint := ""
+		usesClassifier := func(call *ast.CallExpr) bool {
+			f, ok := calleeObj(pass.TypesInfo, call).(*types.Func)
+			return ok && classifiers[f.Origin()]
+		}
+		if len(classifiers) > 0 && !pi.calls(fd.Body, 2, usesClassifier) {
+			hint = fmt.Sprintf(" (this package has %s to tell its errors apart)", strings.Join(classifierNames(classifiers), ", "))
+		}
+		ef.returnedErrors(fd, idx, func(ret ast.Node, o errOrigin) {
 			switch o.kind {
 			case errConstructed:
 				if !o.hasCallee() {
@@ -71,42 +68,30 @@ func runMSS(pass *analysis.Pass) (any, error) {
 					// invariant; a generic failure status is fine for those.
 					return
 				}
-				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map the network error to a bridgev2.MessageStatus", fd.Name.Name, describeOrigin(pass.Fset, o)))
-				if firstRaw == nil {
-					firstRaw = ret
-				}
+				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map the network error to a bridgev2.MessageStatus%s", fd.Name.Name, describeOrigin(pass.Fset, o), hint))
 			case errRaw:
-				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map it to a bridgev2.MessageStatus", fd.Name.Name, describeOrigin(pass.Fset, o)))
-				if firstRaw == nil {
-					firstRaw = ret
-				}
-			case errJoin:
-				report(pass, ret, EP003, fmt.Sprintf("%s returns errors.Join; users see a multi-line raw error", fd.Name.Name))
+				report(pass, ret, MSS001, fmt.Sprintf("%s returns %s; map it to a bridgev2.MessageStatus%s", fd.Name.Name, describeOrigin(pass.Fset, o), hint))
 			}
 		})
-		if firstRaw != nil && len(classifiers) > 0 && !usesClassifier {
-			report(pass, firstRaw, MSS006, fmt.Sprintf("this package has %s but %s returns library errors without using it", strings.Join(classifierNames(classifiers), ", "), fd.Name.Name))
-		}
 		checkBlockingSends(pass, fd)
 	}
 
 	eachStatusChain(pi, func(c *statusChain) {
 		checkStatusChain(pass, ef, c)
 	})
-	return nil, nil
 }
 
 func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
 	info := pass.TypesInfo
 	var innerOrigin errOrigin
-	if c.inner != nil {
-		innerOrigin = ef.classify(infoFor(pass).enclosingFunc(c.root), c.inner, c.root.Pos(), 1)
+	if c.err != nil {
+		innerOrigin = ef.classify(ef.pi.frame(ef.pi.enclosingFunc(c.root), 1), c.err)
 	}
 
 	// MSS002
-	if c.known && !c.hasStatus() {
-		if reason, ok := c.reason(info); ok && permanentReasons[reason] {
-			report(pass, c.node(), MSS002, fmt.Sprintf("status has ErrorReason %s but no WithStatus(event.MessageStatusFail), so clients offer a retry that can't work", reason))
+	if _, hasStatus := c.arg("WithStatus", "Status"); c.known && !hasStatus {
+		if reason, ok := c.reason(); ok && permanentReasons[reason] {
+			report(pass, c.node, MSS002, fmt.Sprintf("status has ErrorReason %s but no WithStatus(event.MessageStatusFail), so clients offer a retry that can't work", reason))
 		}
 	}
 
@@ -114,86 +99,60 @@ func checkStatusChain(pass *analysis.Pass, ef *errFlow, c *statusChain) {
 	if c.has("WithErrorAsMessage") {
 		switch {
 		case innerOrigin.kind == errRaw:
-			report(pass, c.node(), MSS003, fmt.Sprintf("WithErrorAsMessage shows the %s to users; write a fixed human message with WithMessage", describeOrigin(pass.Fset, innerOrigin)))
+			report(pass, c.node, MSS003, fmt.Sprintf("WithErrorAsMessage shows the %s to users; write a fixed human message with WithMessage", describeOrigin(pass.Fset, innerOrigin)))
 		case innerOrigin.formatsErr:
-			report(pass, c.node(), MSS003, "WithErrorAsMessage shows an error that formats another error or a status code; write a fixed human message with WithMessage")
+			report(pass, c.node, MSS003, "WithErrorAsMessage shows an error that formats another error or a status code; write a fixed human message with WithMessage")
 		case innerOrigin.kind == errJoin:
-			report(pass, c.node(), MSS003, "WithErrorAsMessage shows an errors.Join result to users")
+			report(pass, c.node, MSS003, "WithErrorAsMessage shows an errors.Join result to users")
 		}
 	}
-	if m, ok := c.message(); ok && exprShowsError(pass, m) {
+	if m, ok := c.arg("WithMessage", "Message"); ok && exprShowsError(pass, m) {
 		report(pass, m, MSS003, "status message is built from raw error text; use a fixed human string and keep the error as InternalError")
 	}
 
 	// MSS004 (partial): certain=true on a timeout
-	if certain, ok := c.certain(info); ok && certain && c.inner != nil && mentionsTimeout(info, c.inner) {
-		report(pass, c.node(), MSS004, "WithIsCertain(true) on a timeout; the message may have been sent, so certainty should be false")
+	if certain, ok := c.certain(info); ok && certain && c.err != nil && mentionsTimeout(info, c.err) {
+		report(pass, c.node, MSS004, "WithIsCertain(true) on a timeout; the message may have been sent, so certainty should be false")
 	}
 
 	// MSS005: WrapErrorInStatus defaults ErrorReason to GenericError, so only literals can leave it empty.
-	if _, isLit := c.root.(*ast.CompositeLit); isLit {
-		checkMissingReason(pass, c)
-	}
-}
-
-func checkMissingReason(pass *analysis.Pass, c *statusChain) {
-	info := pass.TypesInfo
-	if _, hasMsg := c.message(); hasMsg {
-		if _, hasCertain := c.certain(info); hasCertain || c.has("WithIsCertain") {
-			if _, hasReason := c.reason(info); !hasReason {
-				report(pass, c.node(), MSS005, "status sets a message and certainty but no ErrorReason; reasons drive checkpoints and analytics")
-			}
-		}
+	_, hasMsg := c.arg("WithMessage", "Message")
+	_, hasCertain := c.certain(info)
+	if _, hasReason := c.reason(); c.lit != nil && hasMsg && (hasCertain || c.has("WithIsCertain")) && !hasReason {
+		report(pass, c.node, MSS005, "status sets a message and certainty but no ErrorReason; reasons drive checkpoints and analytics")
 	}
 }
 
 // exprShowsError reports whether e turns an error into text: err.Error(), fmt.Sprint*(..., err).
 func exprShowsError(pass *analysis.Pass, e ast.Expr) bool {
 	info := pass.TypesInfo
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
+	return anyNode(e, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || found {
-			return !found
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(call.Args) == 0 && isErrorType(info.TypeOf(sel.X)) && !isLocalErrorType(pass, info.TypeOf(sel.X)) {
-			found = true
+		if !ok {
 			return false
 		}
-		if isPkgFunc(calleeObj(info, call), "fmt", "Sprintf", "Sprint", "Sprintln") {
-			for _, arg := range call.Args {
-				if isErrorType(info.TypeOf(arg)) {
-					found = true
-					return false
-				}
-			}
+		if err := errorText(info, call); err != nil && !isLocalErrorType(pass, info.TypeOf(err)) {
+			return true
 		}
-		return true
+		return isPkgFunc(calleeObj(info, call), "fmt", "Sprintf", "Sprint", "Sprintln") &&
+			slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return isErrorType(info.TypeOf(arg)) })
 	})
-	return found
 }
 
 // mentionsTimeout reports whether e is a timeout: one of the standard deadline sentinels, or a call to
 // net.Error's Timeout method. A library's own timeout error isn't recognisable without being told, and
 // guessing from the name of the variable holding it flagged unrelated code.
 func mentionsTimeout(info *types.Info, e ast.Expr) bool {
-	found := false
-	ast.Inspect(e, func(n ast.Node) bool {
+	return anyNode(e, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
-			if obj := info.Uses[x.Sel]; obj != nil && obj.Pkg() != nil {
-				if (obj.Pkg().Path() == "context" && obj.Name() == "DeadlineExceeded") || (obj.Pkg().Path() == "os" && obj.Name() == "ErrDeadlineExceeded") {
-					found = true
-				}
-			}
+			return isPkgFunc(info.Uses[x.Sel], "context", "DeadlineExceeded") || isPkgFunc(info.Uses[x.Sel], "os", "ErrDeadlineExceeded")
 		case *ast.CallExpr:
-			if obj, ok := calleeObj(info, x).(*types.Func); ok && obj.Name() == "Timeout" && isNamed(recvType(obj), "net", "Error") {
-				found = true
-			}
+			obj, ok := calleeObj(info, x).(*types.Func)
+			return ok && obj.Name() == "Timeout" && isNamed(recvType(obj), "net", "Error")
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
 // findClassifiers returns package functions shaped func(error) string|int that call errors.As, plus configured ones.
@@ -216,12 +175,9 @@ func findClassifiers(pi *pkgInfo, cfg *Config) map[*types.Func]bool {
 		if !ok || basic.Info()&(types.IsString|types.IsInteger) == 0 || !classifierNameRegex.MatchString(obj.Name()) {
 			continue
 		}
-		callsAs := false
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && isPkgFunc(calleeObj(pi.pass.TypesInfo, call), "errors", "As", "AsType") {
-				callsAs = true
-			}
-			return !callsAs
+		callsAs := anyNode(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			return ok && isPkgFunc(calleeObj(pi.pass.TypesInfo, call), "errors", "As", "AsType")
 		})
 		if callsAs {
 			out[obj] = true
@@ -235,28 +191,8 @@ func classifierNames(m map[*types.Func]bool) []string {
 	for f := range m {
 		names = append(names, f.Name())
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
-}
-
-func callsAny(pass *analysis.Pass, pi *pkgInfo, body ast.Node, fns map[*types.Func]bool, depth int) bool {
-	if len(fns) == 0 || body == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if f, ok := calleeObj(pass.TypesInfo, call).(*types.Func); ok && fns[f.Origin()] {
-				found = true
-			} else if depth > 0 {
-				if fd := pi.declOf(call); fd != nil && callsAny(pass, pi, fd.Body, fns, depth-1) {
-					found = true
-				}
-			}
-		}
-		return !found
-	})
-	return found
 }
 
 // checkBlockingSends implements GR007 for a Matrix handler.
@@ -267,15 +203,8 @@ func checkBlockingSends(pass *analysis.Pass, fd *ast.FuncDecl) {
 		if !ok {
 			return true
 		}
-		if parent, ok := pi.parents[send].(*ast.CommClause); ok && parent.Comm == send {
-			if sel, ok := pi.parents[parent].(*ast.BlockStmt); ok {
-				if ss, ok := pi.parents[sel].(*ast.SelectStmt); ok && selectHasDefault(ss) {
-					return true
-				}
-			}
-			if hasReceiveCase(pi, parent) {
-				return true
-			}
+		if cc, ok := pi.parents[send].(*ast.CommClause); ok && cc.Comm == send && selectGivesWay(pi, cc) {
+			return true
 		}
 		if ch, ok := pass.TypesInfo.TypeOf(send.Chan).Underlying().(*types.Chan); ok && ch != nil {
 			report(pass, send, GR007, fmt.Sprintf("%s does a channel send that can block the portal event loop; use select with a default or ctx.Done() case", fd.Name.Name))
@@ -284,55 +213,31 @@ func checkBlockingSends(pass *analysis.Pass, fd *ast.FuncDecl) {
 	})
 }
 
-func selectHasDefault(ss *ast.SelectStmt) bool {
-	for _, s := range ss.Body.List {
-		if cc, ok := s.(*ast.CommClause); ok && cc.Comm == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// hasReceiveCase reports whether the select around cc also waits on a receive, like ctx.Done(), a timer
-// or a stop channel, so the send gives up instead of blocking forever.
-func hasReceiveCase(pi *pkgInfo, cc *ast.CommClause) bool {
+// selectGivesWay reports whether the select around the case cc has another way out: a default, or a
+// receive like ctx.Done(), a timer or a stop channel, so a send gives up instead of blocking forever.
+func selectGivesWay(pi *pkgInfo, cc *ast.CommClause) bool {
 	block, ok := pi.parents[cc].(*ast.BlockStmt)
-	if !ok {
-		return false
-	}
-	for _, s := range block.List {
+	return ok && slices.ContainsFunc(block.List, func(s ast.Stmt) bool {
 		other, ok := s.(*ast.CommClause)
-		if !ok || other == cc || other.Comm == nil {
-			continue
+		if !ok || other == cc {
+			return false
 		}
-		if _, isSend := other.Comm.(*ast.SendStmt); !isSend {
-			return true
-		}
-	}
-	return false
+		_, isSend := other.Comm.(*ast.SendStmt)
+		return !isSend
+	})
 }
 
 // isLocalErrorType reports whether t is a concrete error type declared in the package being linted, or in
 // another package of its module that isn't a network library. Its Error method is the bridge's own text
 // (often a fixed user-facing notice), not a raw error from a library.
 func isLocalErrorType(pass *analysis.Pass, t types.Type) bool {
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok || types.IsInterface(named) || named.Obj().Pkg() == nil {
+	named := namedType(t)
+	if named == nil || types.IsInterface(named) || named.Obj().Pkg() == nil {
 		return false
 	}
 	pkg := named.Obj().Pkg()
 	if pkg == pass.Pkg {
 		return true
 	}
-	if pass.Module == nil || pass.Module.Path == "" {
-		return false
-	}
-	if path := pkg.Path(); path != pass.Module.Path && !strings.HasPrefix(path, pass.Module.Path+"/") {
-		return false
-	}
-	r, _ := pass.ResultOf[NetAnalyzer].(*netReach)
-	return !r.pkgReaches(pkg)
+	return pass.Module != nil && pass.Module.Path != "" && pathWithin(pkg.Path(), pass.Module.Path) && !netOf(pass).pkgReaches(pkg)
 }

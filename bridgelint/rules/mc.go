@@ -2,97 +2,39 @@ package rules
 
 import (
 	"go/ast"
-	"go/constant"
-	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/cfg"
 )
 
 var MCAnalyzer = &analysis.Analyzer{
 	Name: "mc",
 	Doc:  "Matrix content rules (MC001-MC003): avatar hashes, media info and capabilities that clients depend on",
-	Run:  runMC,
+	Run:  checks(runMC),
 }
 
-func runMC(pass *analysis.Pass) (any, error) {
-	if err := ConfigError(pass); err != nil {
-		return nil, err
-	}
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			var body *ast.BlockStmt
-			switch fn := n.(type) {
-			case *ast.FuncDecl:
-				body = fn.Body
-			case *ast.FuncLit:
-				body = fn.Body
-			}
-			if body != nil {
+func runMC(pass *analysis.Pass, pi *pkgInfo, cfg *Config) {
+	inspectFiles(pass, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			if body := funcBody(n); body != nil {
 				checkAvatarHash(pass, body)
 				checkMediaInfo(pass, body)
 			}
-			return true
-		})
-	}
-	checkGIFCapability(pass)
-	return nil, nil
-}
-
-// compositeOf returns the composite literal e builds, looking through & and parentheses.
-func compositeOf(e ast.Expr) *ast.CompositeLit {
-	e = unparen(e)
-	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
-		e = unparen(u.X)
-	}
-	lit, _ := e.(*ast.CompositeLit)
-	return lit
-}
-
-func litField(lit *ast.CompositeLit, name string) (*ast.KeyValueExpr, bool) {
-	for _, elt := range lit.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == name {
-				return kv, true
-			}
 		}
-	}
-	return nil, false
-}
-
-func isConstValue(info *types.Info, e ast.Expr, kind constant.Kind, match func(constant.Value) bool) bool {
-	tv, ok := info.Types[e]
-	return ok && tv.Value != nil && tv.Value.Kind() == kind && match(tv.Value)
-}
-
-func isStringConst(info *types.Info, e ast.Expr) bool {
-	return isConstValue(info, e, constant.String, func(constant.Value) bool { return true })
+		return true
+	})
+	checkGIFCapability(pass)
 }
 
 // literalTargets maps each composite literal assigned or declared in body to the expression it's stored in.
-func literalTargets(body ast.Node) map[*ast.CompositeLit]string {
-	targets := map[*ast.CompositeLit]string{}
+func literalTargets(pi *pkgInfo, body ast.Node) map[*ast.CompositeLit]ast.Expr {
+	targets := map[*ast.CompositeLit]ast.Expr{}
 	ast.Inspect(body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			if len(x.Lhs) == len(x.Rhs) {
-				for i, rhs := range x.Rhs {
-					if lit := compositeOf(rhs); lit != nil {
-						targets[lit] = types.ExprString(x.Lhs[i])
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			for i, name := range x.Names {
-				if i < len(x.Values) {
-					if lit := compositeOf(x.Values[i]); lit != nil {
-						targets[lit] = name.Name
-					}
-				}
+		if lit, ok := n.(*ast.CompositeLit); ok {
+			if target := pi.storedIn(lit); target != nil {
+				targets[lit] = target
 			}
 		}
 		return true
@@ -106,8 +48,23 @@ func literalTargets(body ast.Node) map[*ast.CompositeLit]string {
 func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	info := pass.TypesInfo
 	isAvatar := func(e ast.Expr) bool { return isNamed(info.TypeOf(e), pathBridgev2, "Avatar") }
-	targets := literalTargets(body)
-	hashAssigned := map[string]bool{}
+	isStringConst := func(e ast.Expr) bool {
+		_, ok := constString(info, e)
+		return ok
+	}
+	targets := literalTargets(infoFor(pass), body)
+	var hashAssigns []*ast.SelectorExpr
+	// hashSet reports whether a Hash is assigned to the avatar in target after it's built.
+	hashSet := func(lit *ast.CompositeLit, target string) bool {
+		ff := infoFor(pass).flow(body)
+		at, ok := ff.pointOf(lit)
+		return ok && ff.after(at, func(n ast.Node) flowStep {
+			if slices.ContainsFunc(hashAssigns, func(sel *ast.SelectorExpr) bool { return containsNode(n, sel) && types.ExprString(sel.X) == target }) {
+				return flowFound
+			}
+			return flowNext
+		})
+	}
 	type built struct {
 		lit     *ast.CompositeLit
 		hasHash bool
@@ -115,10 +72,8 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	litFor := map[string]built{}
 	var mxcAssigns []*ast.SelectorExpr
 	var noHash []*ast.KeyValueExpr
-	ast.Inspect(body, func(n ast.Node) bool {
+	inspectFunc(body, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.FuncLit:
-			return false
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
 				sel, ok := unparen(lhs).(*ast.SelectorExpr)
@@ -127,9 +82,9 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 				}
 				switch sel.Sel.Name {
 				case "Hash":
-					hashAssigned[types.ExprString(sel.X)] = true
+					hashAssigns = append(hashAssigns, sel)
 				case "MXC":
-					if len(x.Lhs) == len(x.Rhs) && isStringConst(info, x.Rhs[i]) {
+					if len(x.Lhs) == len(x.Rhs) && isStringConst(x.Rhs[i]) {
 						continue
 					}
 					mxcAssigns = append(mxcAssigns, sel)
@@ -141,15 +96,17 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 			}
 			_, hasHash := litField(x, "Hash")
 			if target, ok := targets[x]; ok {
-				litFor[target] = built{x, hasHash}
+				litFor[types.ExprString(target)] = built{x, hasHash}
 			}
 			mxc, hasMXC := litField(x, "MXC")
 			// A constant MXC is a fixed avatar, which never needs a later update to get through.
-			if !hasMXC || hasHash || isStringConst(info, mxc.Value) {
+			if !hasMXC || hasHash || isStringConst(mxc.Value) {
 				return true
 			}
-			if rm, ok := litField(x, "Remove"); ok && isConstValue(info, rm.Value, constant.Bool, constant.BoolVal) {
-				return true
+			if rm, ok := litField(x, "Remove"); ok {
+				if remove, _ := constBool(info, rm.Value); remove {
+					return true
+				}
 			}
 			noHash = append(noHash, mxc)
 		}
@@ -157,13 +114,13 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 	})
 	const msg = "avatar has an MXC but no Hash; bridgev2 skips the update when the hash is unchanged, so later avatar changes never reach Matrix. Set Hash, e.g. sha256 of the remote avatar ID or URL"
 	for _, kv := range noHash {
-		var target string
+		set := false
 		for lit, t := range targets {
 			if v, ok := litField(lit, "MXC"); ok && v == kv {
-				target = t
+				set = hashSet(lit, types.ExprString(t))
 			}
 		}
-		if target != "" && hashAssigned[target] {
+		if set {
 			continue
 		}
 		report(pass, kv, MC001, msg)
@@ -172,7 +129,7 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 		target := types.ExprString(sel.X)
 		b, ok := litFor[target]
 		// Only avatars built in this function: one passed in or returned by a helper may already have a hash.
-		if !ok || b.hasHash || hashAssigned[target] {
+		if !ok || b.hasHash || hashSet(b.lit, target) {
 			continue
 		}
 		report(pass, sel, MC001, msg)
@@ -182,7 +139,8 @@ func checkAvatarHash(pass *analysis.Pass, body *ast.BlockStmt) {
 var inlineMediaTypes = map[string]bool{"m.image": true, "m.video": true, "m.audio": true}
 
 func isInlineMediaType(info *types.Info, e ast.Expr) bool {
-	return isConstValue(info, e, constant.String, func(v constant.Value) bool { return inlineMediaTypes[constant.StringVal(v)] })
+	s, _ := constString(info, e)
+	return inlineMediaTypes[s]
 }
 
 func isMessageContent(info *types.Info, e ast.Expr) bool {
@@ -194,7 +152,7 @@ func isMessageContent(info *types.Info, e ast.Expr) bool {
 // files, so a GIF without it shows as a still photo and iOS saves voice notes as unplayable .bin files.
 func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	info := pass.TypesInfo
-	targets := literalTargets(body)
+	targets := literalTargets(infoFor(pass), body)
 	// Locals that start as content literals without Info, keyed by variable.
 	fresh := map[types.Object]*ast.CompositeLit{}
 	for lit, target := range targets {
@@ -204,7 +162,7 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 		if _, ok := litField(lit, "Info"); ok {
 			continue
 		}
-		if obj := localVar(info, body, target, lit); obj != nil {
+		if obj := localVar(info, body, target); obj != nil {
 			fresh[obj] = lit
 		}
 	}
@@ -215,10 +173,8 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	}
 	var sources []source
 	hasURL := map[types.Object]bool{}
-	ast.Inspect(body, func(n ast.Node) bool {
+	inspectFunc(body, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.FuncLit:
-			return false
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
 				sel, ok := unparen(lhs).(*ast.SelectorExpr)
@@ -257,7 +213,7 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 			_, file := litField(x, "File")
 			var obj types.Object
 			if target, ok := targets[x]; ok {
-				obj = localVar(info, body, target, x)
+				obj = localVar(info, body, target)
 			}
 			if obj != nil {
 				if url || file {
@@ -273,7 +229,6 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 	if len(sources) == 0 {
 		return
 	}
-	var g *cfg.CFG
 	for _, src := range sources {
 		if src.obj != nil && !hasURL[src.obj] {
 			continue
@@ -281,151 +236,70 @@ func checkMediaInfo(pass *analysis.Pass, body *ast.BlockStmt) {
 		if src.obj == nil && !anonymousContentDropsInfo(pass, body, src.lit) {
 			continue
 		}
-		if g == nil {
-			g = cfg.New(body, func(*ast.CallExpr) bool { return true })
-		}
-		if src.obj != nil && infoReachable(pass, g, src.node, src.obj) {
+		if src.obj != nil && infoReachable(pass, infoFor(pass).flow(body), src.node, src.obj) {
 			continue
 		}
 		report(pass, src.node, MC003, "image, video or audio content without Info on any path; clients need info.mimetype (and w/h for images and video) to render it and name cached files")
 	}
 }
 
-// localVar resolves target to a variable declared in body, or nil.
-func localVar(info *types.Info, body *ast.BlockStmt, target string, lit *ast.CompositeLit) types.Object {
-	var obj types.Object
-	ast.Inspect(body, func(n ast.Node) bool {
-		if obj != nil {
-			return false
+// localVar returns the variable target names when it's declared in body, or nil.
+func localVar(info *types.Info, body *ast.BlockStmt, target ast.Expr) types.Object {
+	if id := identOf(target); id != nil {
+		if v, ok := info.ObjectOf(id).(*types.Var); ok && v.Pos() >= body.Pos() && v.Pos() < body.End() {
+			return v
 		}
-		id, ok := n.(*ast.Ident)
-		if ok && id.Name == target {
-			if o, ok := info.Defs[id].(*types.Var); ok && o.Pos() >= body.Pos() && o.Pos() < body.End() {
-				obj = o
-			} else if o, ok := info.Uses[id].(*types.Var); ok && o.Pos() >= body.Pos() && o.Pos() < body.End() && id.Pos() < lit.Pos() {
-				obj = o
-			}
-		}
-		return true
-	})
-	return obj
+	}
+	return nil
 }
 
 // anonymousContentDropsInfo reports whether a content literal that isn't stored in a local can't get an
 // Info later: it isn't a call argument and nothing in the function assigns any content's Info.
 func anonymousContentDropsInfo(pass *analysis.Pass, body *ast.BlockStmt, lit *ast.CompositeLit) bool {
-	info := pass.TypesInfo
-	ok := true
-	ast.Inspect(body, func(n ast.Node) bool {
-		if !ok {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			for _, arg := range x.Args {
-				if compositeOf(arg) == lit {
-					ok = false
-				}
-			}
-		case *ast.AssignStmt:
-			for _, lhs := range x.Lhs {
-				if sel, isSel := unparen(lhs).(*ast.SelectorExpr); isSel && sel.Sel.Name == "Info" && isMessageContent(info, sel.X) {
-					ok = false
-				}
-			}
-		}
-		return ok
+	passed := anyNode(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		return ok && slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return compositeOf(arg) == lit })
 	})
-	return ok
+	return !passed && !assignsField(pass.TypesInfo, body, "Info", func(t types.Type) bool { return isNamed(t, pathEvent, "MessageEventContent") })
 }
 
 // infoReachable reports whether any statement reachable from src sets obj's Info, hands obj (or its
 // Info) to a call, or replaces obj.
-func infoReachable(pass *analysis.Pass, g *cfg.CFG, src ast.Node, obj types.Object) bool {
+func infoReachable(pass *analysis.Pass, ff *funcFlow, src ast.Node, obj types.Object) bool {
 	info := pass.TypesInfo
-	isObj := func(e ast.Expr) bool {
-		e = unparen(e)
-		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
-			e = unparen(u.X)
-		}
-		if sel, ok := e.(*ast.SelectorExpr); ok && sel.Sel.Name == "Info" {
-			e = unparen(sel.X)
-		}
-		id, ok := e.(*ast.Ident)
-		return ok && info.ObjectOf(id) == obj
-	}
+	isObj := func(e ast.Expr) bool { return refersTo(info, e, obj, "Info") }
 	sets := func(n ast.Node) bool {
-		found := false
-		ast.Inspect(n, func(m ast.Node) bool {
-			if found {
-				return false
-			}
+		return anyNode(n, func(m ast.Node) bool {
 			switch x := m.(type) {
 			case *ast.AssignStmt:
-				for _, lhs := range x.Lhs {
+				return slices.ContainsFunc(x.Lhs, func(lhs ast.Expr) bool {
 					lhs = unparen(lhs)
-					if id, ok := lhs.(*ast.Ident); ok && info.ObjectOf(id) == obj && !(x.Pos() <= src.Pos() && src.End() <= x.End()) {
-						found = true
+					if id, ok := lhs.(*ast.Ident); ok && info.ObjectOf(id) == obj && !containsNode(x, src) {
+						return true
 					}
-					for {
-						sel, ok := lhs.(*ast.SelectorExpr)
-						if !ok {
-							break
-						}
+					for sel, ok := lhs.(*ast.SelectorExpr); ok; sel, ok = unparen(sel.X).(*ast.SelectorExpr) {
 						if sel.Sel.Name == "Info" && isObj(sel.X) {
-							found = true
+							return true
 						}
-						lhs = unparen(sel.X)
 					}
-				}
+					return false
+				})
 			case *ast.CallExpr:
-				for _, arg := range x.Args {
-					if isObj(arg) {
-						found = true
-					}
-				}
+				return slices.ContainsFunc(x.Args, isObj)
 			}
-			return !found
+			return false
 		})
-		return found
 	}
-	var start *cfg.Block
-	startIdx := -1
-	for _, b := range g.Blocks {
-		for i, n := range b.Nodes {
-			if n.Pos() <= src.Pos() && src.End() <= n.End() {
-				start, startIdx = b, i
-			}
-		}
-		if start != nil {
-			break
-		}
-	}
-	if start == nil {
+	at, ok := ff.pointOf(src)
+	if !ok {
 		return true
 	}
-	for _, n := range start.Nodes[startIdx:] {
+	return sets(at.block.Nodes[at.index]) || ff.after(at, func(n ast.Node) flowStep {
 		if sets(n) {
-			return true
+			return flowFound
 		}
-	}
-	seen := map[*cfg.Block]bool{start: true}
-	queue := append([]*cfg.Block(nil), start.Succs...)
-	for len(queue) > 0 {
-		b := queue[0]
-		queue = queue[1:]
-		if seen[b] {
-			continue
-		}
-		seen[b] = true
-		for _, n := range b.Nodes {
-			if sets(n) {
-				return true
-			}
-		}
-		queue = append(queue, b.Succs...)
-	}
-	return false
+		return flowNext
+	})
 }
 
 // checkGIFCapability implements MC002: Beeper clients only enable their GIF picker when the room features
@@ -434,37 +308,28 @@ func checkGIFCapability(pass *analysis.Pass) {
 	info := pass.TypesInfo
 	declaresGIF := false
 	var gifEntries []ast.Node
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.Ident:
-				if c, ok := info.Uses[x].(*types.Const); ok && c.Pkg() != nil && c.Pkg().Path() == pathEvent && c.Name() == "CapMsgGIF" {
-					declaresGIF = true
+	inspectFiles(pass, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			declaresGIF = declaresGIF || isPkgFunc(info.Uses[x], pathEvent, "CapMsgGIF")
+		case *ast.BasicLit:
+			declaresGIF = declaresGIF || isConstString(info, x, "fi.mau.gif")
+		case *ast.CompositeLit:
+			if !isNamed(info.TypeOf(x), pathEvent, "FileFeatureMap") {
+				return true
+			}
+			for _, elt := range x.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok || !isConstString(info, kv.Key, "m.image") {
+					continue
 				}
-			case *ast.BasicLit:
-				if isConstValue(info, x, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "fi.mau.gif" }) {
-					declaresGIF = true
-				}
-			case *ast.CompositeLit:
-				if !isNamed(info.TypeOf(x), pathEvent, "FileFeatureMap") {
-					return true
-				}
-				for _, elt := range x.Elts {
-					kv, ok := elt.(*ast.KeyValueExpr)
-					if !ok || !isConstValue(info, kv.Key, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "m.image" }) {
-						continue
-					}
-					if entry := gifMimeEntry(pass, kv.Value); entry != nil {
-						gifEntries = append(gifEntries, entry)
-					}
+				if entry := gifMimeEntry(pass, kv.Value); entry != nil {
+					gifEntries = append(gifEntries, entry)
 				}
 			}
-			return true
-		})
-	}
+		}
+		return true
+	})
 	if declaresGIF {
 		return
 	}
@@ -487,45 +352,18 @@ func gifMimeEntry(pass *analysis.Pass, e ast.Expr) ast.Node {
 	}
 	mimes := compositeOf(mt.Value)
 	if mimes == nil {
-		if id, ok := unparen(mt.Value).(*ast.Ident); ok {
-			if v, ok := info.Uses[id].(*types.Var); ok && v.Parent() == pass.Pkg.Scope() {
-				mimes = pkgVarLiteral(pass, v)
-			}
-		}
+		mimes = compositeOf(infoFor(pass).initOf(usedObj(info, mt.Value)))
 	}
 	if mimes == nil {
 		return nil
 	}
 	for _, elt := range mimes.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
-		if !ok || !isConstValue(info, kv.Key, constant.String, func(v constant.Value) bool { return constant.StringVal(v) == "image/gif" }) {
+		if !ok || !isConstString(info, kv.Key, "image/gif") {
 			continue
 		}
-		if isConstValue(info, kv.Value, constant.Int, func(v constant.Value) bool {
-			n, exact := constant.Int64Val(v)
-			return exact && n > 0
-		}) {
+		if n, ok := constInt(info, kv.Value); ok && n > 0 {
 			return kv
-		}
-	}
-	return nil
-}
-
-func pkgVarLiteral(pass *analysis.Pass, v *types.Var) *ast.CompositeLit {
-	for _, f := range pass.Files {
-		for _, d := range f.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				vs := spec.(*ast.ValueSpec)
-				for i, name := range vs.Names {
-					if pass.TypesInfo.Defs[name] == v && i < len(vs.Values) {
-						return compositeOf(vs.Values[i])
-					}
-				}
-			}
 		}
 	}
 	return nil
