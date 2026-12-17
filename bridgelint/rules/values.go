@@ -221,6 +221,8 @@ type frame struct {
 	// args holds what the parameters were called with, in caller.
 	args   map[*types.Var]ast.Expr
 	caller *frame
+	// call is the call in caller that entered fn.
+	call *ast.CallExpr
 	// depth is how many more calls into functions of the package are followed from here.
 	depth int
 }
@@ -333,7 +335,7 @@ func (fo *follower) enter(fr *frame, call *ast.CallExpr) (*frame, func()) {
 		return nil, func() {}
 	}
 	fo.fns[callee] = true
-	inner := &frame{fn: callee, decl: callee, caller: fr, depth: fr.depth - 1, args: map[*types.Var]ast.Expr{}}
+	inner := &frame{fn: callee, decl: callee, caller: fr, call: call, depth: fr.depth - 1, args: map[*types.Var]ast.Expr{}}
 	if sig := funcType(fo.info, callee); sig != nil && !sig.Variadic() && sig.Params().Len() == len(call.Args) {
 		for i := 0; i < sig.Params().Len(); i++ {
 			inner.args[sig.Params().At(i)] = call.Args[i]
