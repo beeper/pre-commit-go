@@ -494,11 +494,13 @@ func (sp *sharedPool) spreadLib(calls []*ast.CallExpr, facts map[*types.Func]*li
 }
 
 // reportLibCalls reports the bridge's calls to library methods that send their receiver's credentials
-// through a shared pool, made on a library client that belongs to one login.
+// through a shared pool, made on a library client that belongs to one login. Each method is reported once
+// per package, at its first such call: the fix is in the library, not at the calls.
 func (sp *sharedPool) reportLibCalls(calls []*ast.CallExpr) {
+	reported := map[*types.Func]bool{}
 	for _, call := range calls {
-		f := calleeObj(sp.info, call).(*types.Func)
-		if f.Pkg() == sp.pass.Pkg {
+		f := calleeObj(sp.info, call).(*types.Func).Origin()
+		if f.Pkg() == sp.pass.Pkg || reported[f] {
 			continue
 		}
 		fact := sp.libFactOf(f, nil)
@@ -515,6 +517,7 @@ func (sp *sharedPool) reportLibCalls(calls []*ast.CallExpr) {
 		if !sp.loginClient(fr, sel.X, s.Index()) {
 			continue
 		}
+		reported[f] = true
 		name := f.Pkg().Name() + "." + calleeName(f)
 		if recvTypeName(f) == "" {
 			name = calleeName(f)

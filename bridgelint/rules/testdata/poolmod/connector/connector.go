@@ -52,6 +52,7 @@ func (c *Client) Connect(ctx context.Context) {
 	_ = c.api.Sync(ctx) // want `GR014: sharedlib.Client.Sync sends this login's credentials`
 	api := c.api
 	_ = api.Upload(ctx) // want `GR014: sharedlib.Client.Upload sends this login's credentials`
+	_ = c.api.Me(ctx)
 	_ = c.api.Status(ctx)
 	_ = c.configurable.Me(ctx)
 	_ = c.injected.Me(ctx)
@@ -75,9 +76,10 @@ type Login struct {
 func (l *Login) Start(ctx context.Context) (*bridgev2.LoginStep, error) { return nil, nil }
 func (l *Login) Cancel()                                                {}
 
+// Submit's call is the package's second to Me, and each library method is reported once per package.
 func (l *Login) Submit(ctx context.Context, token string) error {
 	client := sharedlib.NewClient(token)
-	return client.Me(ctx) // want `GR014: sharedlib.Client.Me sends this login's credentials`
+	return client.Me(ctx)
 }
 
 // checkToken isn't a method of a login, so where its client comes from can't be told.
