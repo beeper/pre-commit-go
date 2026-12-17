@@ -87,6 +87,7 @@ var (
 	GR009 = rule("GR009", SeverityWarning, "package-level map or slice written at runtime, shared across logins")
 	GR011 = rule("GR011", SeverityWarning, "RoomFeatures.ID is constant while capabilities vary")
 	GR013 = rule("GR013", SeverityWarning, "LogoutRemote doesn't stop the client")
+	GR014 = rule("GR014", SeverityWarning, "login credentials sent through a connection pool shared by every login")
 
 	MC001 = rule("MC001", SeverityError, "pre-uploaded avatar without a hash")
 	MC002 = rule("MC002", SeverityWarning, "GIFs accepted but fi.mau.gif not declared")

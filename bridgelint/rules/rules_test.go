@@ -162,6 +162,7 @@ func TestGR(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), GRAnalyzer, "gr")
 	MautrixVersion = ""
 	analysistest.Run(t, analysistest.TestData(), GRAnalyzer, "grunknown")
+	analysistest.Run(t, analysistest.TestData(), GRPoolAnalyzer, "grpool", "example.com/poollib")
 }
 
 func TestMC(t *testing.T) {
