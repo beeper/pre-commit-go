@@ -121,6 +121,12 @@ type sharedPool struct {
 	paramWhat string
 	// sending is what the value being checked is about to be sent as.
 	sending string
+	// lib is set when the package is a library the bridge depends on: a package of another module.
+	lib bool
+	// instRoot is the variable the first per-login field found was read from, and instFrame the function
+	// it was read in.
+	instRoot  *types.Var
+	instFrame *frame
 }
 
 func newSharedPool(pass *analysis.Pass, pi *pkgInfo) *sharedPool {
@@ -132,6 +138,7 @@ func newSharedPool(pass *analysis.Pass, pi *pkgInfo) *sharedPool {
 		retransported: map[types.Object]bool{},
 		memo:          map[*types.Var]poolResult{},
 		visiting:      map[*types.Var]bool{},
+		lib:           isLibrary(pass),
 	}
 	sp.scanWrites()
 	return sp
@@ -143,7 +150,46 @@ var GRPoolAnalyzer = &analysis.Analyzer{
 	Name:      "grpool",
 	Doc:       "credentials sent through a connection pool shared by every login (GR014)",
 	Run:       checks(runGRPool),
-	FactTypes: []analysis.Fact{new(sharedPoolFact), new(runtimeFieldFact)},
+	FactTypes: []analysis.Fact{new(sharedPoolFact), new(sharedPoolReqFact), new(libPoolFact), new(runtimeFieldFact)},
+}
+
+// libPoolDepth is how many callers in a library a credential request is passed up through.
+const libPoolDepth = 3
+
+// sharedPoolReqFact records that a function sends a request it's handed as a parameter through a
+// connection pool shared by every login on the process, so a caller that sets credentials on it is
+// reported.
+type sharedPoolReqFact struct {
+	Params []int
+	Why    string
+}
+
+func (*sharedPoolReqFact) AFact() {}
+
+func (f *sharedPoolReqFact) String() string {
+	return fmt.Sprintf("sharedPoolReq%v", f.Params)
+}
+
+// libPoolFact records that a method of a library sends credentials kept in its receiver through a
+// connection pool shared by every login on the process, one the bridge can't replace. A bridge calling it
+// on a client that belongs to one login is reported.
+type libPoolFact struct {
+	Why string
+	// Depth is how many calls the method is from the one that makes the request.
+	Depth int
+}
+
+func (*libPoolFact) AFact() {}
+
+func (f *libPoolFact) String() string {
+	return fmt.Sprintf("libPool(%d)", f.Depth)
+}
+
+// isLibrary reports whether the package belongs to a module other than the one being linted, and is one
+// whose functions are followed.
+func isLibrary(pass *analysis.Pass) bool {
+	m := pass.Module
+	return m != nil && m.Path != "" && !m.Main && !notFollowed(pass.Pkg.Path())
 }
 
 // runtimeFieldFact records that a package stores values other than constants in a string field of its
@@ -192,9 +238,18 @@ func inGOROOT(pass *analysis.Pass) bool {
 func checkSharedPool(pass *analysis.Pass, pi *pkgInfo) {
 	sp := newSharedPool(pass, pi)
 	summaries := map[*types.Func]*sharedPoolFact{}
+	reqSummaries := map[*types.Func]*sharedPoolReqFact{}
+	libFacts := map[*types.Func]*libPoolFact{}
+	declFunc := func(fr *frame) *types.Func {
+		if fr == nil || fr.decl == nil || fr.fn != fr.decl {
+			return nil
+		}
+		f, _ := pass.TypesInfo.Defs[fr.decl.Name].(*types.Func)
+		return f
+	}
 	summarise := func(fr *frame, params map[int]bool, what, why string) bool {
-		f, ok := pass.TypesInfo.Defs[fr.decl.Name].(*types.Func)
-		if !ok || fr.fn != fr.decl {
+		f := declFunc(fr)
+		if f == nil {
 			return false
 		}
 		s := summaries[f]
@@ -211,6 +266,36 @@ func checkSharedPool(pass *analysis.Pass, pi *pkgInfo) {
 		}
 		slices.Sort(s.Params)
 		return changed
+	}
+	summariseReq := func(fr *frame, i int, why string) bool {
+		f := declFunc(fr)
+		if f == nil {
+			return false
+		}
+		s := reqSummaries[f]
+		if s == nil {
+			s = &sharedPoolReqFact{Why: why}
+			reqSummaries[f] = s
+		}
+		if slices.Contains(s.Params, i) {
+			return false
+		}
+		s.Params = append(s.Params, i)
+		slices.Sort(s.Params)
+		return true
+	}
+	// found handles a request that carries per-login state through a shared pool. In a library nothing is
+	// reported: the method making it is recorded for the bridge, when the state is kept in its receiver.
+	found := func(fr *frame, n ast.Node, why, msg string) {
+		if !sp.lib {
+			report(pass, n, GR014, msg)
+			return
+		}
+		f := declFunc(fr)
+		if f == nil || sp.instRoot == nil || !sp.fromRecv(sp.instFrame, sp.instRoot) {
+			return
+		}
+		libFacts[f] = &libPoolFact{Why: why}
 	}
 	var calls []*ast.CallExpr
 	for _, fd := range pi.declsInOrder() {
@@ -239,9 +324,11 @@ func checkSharedPool(pass *analysis.Pass, pi *pkgInfo) {
 			sp.reset()
 			sp.params = map[int]bool{}
 			if what := sp.requestCreds(fr, call.Args[0]); what != "" {
-				report(pass, call, GR014, fmt.Sprintf("the request sets %s from this login's state but goes through %s, a connection pool shared by every login on the process; give each login its own http.Transport", what, why))
+				found(fr, call, why, fmt.Sprintf("the request sets %s from this login's state but goes through %s, a connection pool shared by every login on the process; give each login its own http.Transport", what, why))
 			} else if len(sp.params) > 0 {
 				summarise(fr, sp.params, sp.paramWhat, why)
+			} else if i := sp.requestParam(fr, call.Args[0]); i >= 0 {
+				summariseReq(fr, i, why)
 			}
 			return true
 		})
@@ -262,28 +349,66 @@ func checkSharedPool(pass *analysis.Pass, pi *pkgInfo) {
 		}
 		return nil
 	}
+	reqSummaryOf := func(f *types.Func) *sharedPoolReqFact {
+		f = f.Origin()
+		if s := reqSummaries[f]; s != nil {
+			return s
+		}
+		if f.Pkg() == pass.Pkg {
+			return nil
+		}
+		var fact sharedPoolReqFact
+		if pass.ImportObjectFact(f, &fact) {
+			return &fact
+		}
+		return nil
+	}
 	reported := map[*ast.CallExpr]bool{}
 	for changed := true; changed; {
 		changed = false
 		for _, call := range calls {
+			if reported[call] {
+				continue
+			}
 			f := calleeObj(pass.TypesInfo, call).(*types.Func)
-			s := summaryOf(f)
-			if s == nil || reported[call] {
+			s, rs := summaryOf(f), reqSummaryOf(f)
+			if s == nil && rs == nil {
 				continue
 			}
 			if sig := f.Type().(*types.Signature); sig.Variadic() || sig.Params().Len() != len(call.Args) {
 				continue
 			}
 			fr := pi.frame(pi.enclosingFunc(call), sharedPoolDepth)
-			for _, i := range s.Params {
+			if s != nil {
+				for _, i := range s.Params {
+					sp.reset()
+					sp.params = map[int]bool{}
+					if sp.instance(fr, call.Args[i]) {
+						reported[call] = true
+						found(fr, call, s.Why, fmt.Sprintf("%s puts this login's state in %s and sends it through %s, a connection pool shared by every login on the process; give each login its own http.Transport", calleeName(f), s.What, s.Why))
+						break
+					}
+					if len(sp.params) > 0 && summarise(fr, sp.params, s.What, s.Why) {
+						changed = true
+					}
+				}
+			}
+			if rs == nil || reported[call] {
+				continue
+			}
+			for _, i := range rs.Params {
 				sp.reset()
 				sp.params = map[int]bool{}
-				if sp.instance(fr, call.Args[i]) {
+				if what := sp.requestCreds(fr, call.Args[i]); what != "" {
 					reported[call] = true
-					report(pass, call, GR014, fmt.Sprintf("%s puts this login's state in %s and sends it through %s, a connection pool shared by every login on the process; give each login its own http.Transport", calleeName(f), s.What, s.Why))
+					found(fr, call, rs.Why, fmt.Sprintf("the request sets %s from this login's state and %s sends it through %s, a connection pool shared by every login on the process; give each login its own http.Transport", what, calleeName(f), rs.Why))
 					break
 				}
-				if len(sp.params) > 0 && summarise(fr, sp.params, s.What, s.Why) {
+				if len(sp.params) > 0 && summarise(fr, sp.params, sp.paramWhat, rs.Why) {
+					changed = true
+				}
+				sp.reset()
+				if j := sp.requestParam(fr, call.Args[i]); j >= 0 && summariseReq(fr, j, rs.Why) {
 					changed = true
 				}
 			}
@@ -292,11 +417,358 @@ func checkSharedPool(pass *analysis.Pass, pi *pkgInfo) {
 	for f, s := range summaries {
 		pass.ExportObjectFact(f, s)
 	}
+	for f, s := range reqSummaries {
+		pass.ExportObjectFact(f, s)
+	}
+	if sp.lib {
+		sp.spreadLib(calls, libFacts)
+	} else if pi.isBridge {
+		sp.reportLibCalls(calls)
+	}
 	for f := range sp.fields {
 		if f.Pkg() == pass.Pkg && isStringType(f.Type()) && sp.setAtRuntime(f) {
 			pass.ExportObjectFact(f, new(runtimeFieldFact))
 		}
 	}
+}
+
+// libFactOf returns the libPoolFact of a method of another package, or of the package's own from facts.
+func (sp *sharedPool) libFactOf(f *types.Func, facts map[*types.Func]*libPoolFact) *libPoolFact {
+	f = f.Origin()
+	if sig, ok := f.Type().(*types.Signature); !ok || sig.Recv() == nil {
+		return nil
+	}
+	if f.Pkg() == sp.pass.Pkg {
+		return facts[f]
+	}
+	var fact libPoolFact
+	if sp.pass.ImportObjectFact(f, &fact) {
+		return &fact
+	}
+	return nil
+}
+
+// spreadLib passes the library's credential requests up to the methods that make them on their own
+// receiver, so the methods a bridge calls carry them, and exports them. A library that hands out its
+// clients or transports, or lets them be replaced, exports none: the bridge may give each login its own.
+func (sp *sharedPool) spreadLib(calls []*ast.CallExpr, facts map[*types.Func]*libPoolFact) {
+	if len(facts) == 0 && !slices.ContainsFunc(calls, func(c *ast.CallExpr) bool {
+		f, _ := calleeObj(sp.info, c).(*types.Func)
+		return f != nil && f.Pkg() != sp.pass.Pkg && sp.libFactOf(f, nil) != nil
+	}) {
+		return
+	}
+	if exposesPool(sp.pass.Pkg) {
+		return
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, call := range calls {
+			f := calleeObj(sp.info, call).(*types.Func)
+			fact := sp.libFactOf(f, facts)
+			if fact == nil || fact.Depth >= libPoolDepth {
+				continue
+			}
+			sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			fr := sp.pi.frame(sp.pi.enclosingFunc(call), 0)
+			if fr.decl == nil || fr.fn != fr.decl || isTestFile(sp.pass, fr.decl) {
+				continue
+			}
+			caller, _ := sp.info.Defs[fr.decl.Name].(*types.Func)
+			sig := funcType(sp.info, fr.decl)
+			if caller == nil || sig == nil || sig.Recv() == nil || rootObj(sp.info, sel.X) != sig.Recv() {
+				continue
+			}
+			if cur := facts[caller]; cur == nil || cur.Depth > fact.Depth+1 {
+				facts[caller] = &libPoolFact{Why: fact.Why, Depth: fact.Depth + 1}
+				changed = true
+			}
+		}
+	}
+	for f, fact := range facts {
+		sp.pass.ExportObjectFact(f, fact)
+	}
+}
+
+// reportLibCalls reports the bridge's calls to library methods that send their receiver's credentials
+// through a shared pool, made on a library client that belongs to one login.
+func (sp *sharedPool) reportLibCalls(calls []*ast.CallExpr) {
+	for _, call := range calls {
+		f := calleeObj(sp.info, call).(*types.Func)
+		if f.Pkg() == sp.pass.Pkg {
+			continue
+		}
+		fact := sp.libFactOf(f, nil)
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if fact == nil || !ok {
+			continue
+		}
+		s, ok := sp.info.Selections[sel]
+		if !ok || s.Kind() != types.MethodVal {
+			continue
+		}
+		sp.reset()
+		fr := sp.pi.frame(sp.pi.enclosingFunc(call), sharedPoolDepth)
+		if !sp.loginClient(fr, sel.X, s.Index()) {
+			continue
+		}
+		name := f.Pkg().Name() + "." + calleeName(f)
+		if recvTypeName(f) == "" {
+			name = calleeName(f)
+		}
+		report(sp.pass, call, GR014, fmt.Sprintf("%s sends this login's credentials through %s, a connection pool shared by every login on the process; give the library client its own http.Transport", name, fact.Why))
+	}
+}
+
+// loginClient reports whether e, the library client a method is called on through the embedded fields
+// at path, belongs to one login: it's kept in a field of the bridge's NetworkAPI or LoginProcess that the
+// package only sets to values it builds, or it's built in a method of one of those.
+func (sp *sharedPool) loginClient(fr *frame, e ast.Expr, path []int) bool {
+	e = unparen(e)
+	if t := sp.info.TypeOf(e); len(path) > 1 && sp.perLoginType(t) {
+		// The method is promoted from a field embedded in the login's own type.
+		if root, ok := rootObj(sp.info, e).(*types.Var); !ok || isPkgVar(root) {
+			return false
+		}
+		st, ok := derefStruct(t)
+		if !ok || path[0] >= st.NumFields() {
+			return false
+		}
+		return sp.builtField(st.Field(path[0]))
+	}
+	switch x := e.(type) {
+	case *ast.StarExpr:
+		return sp.loginClient(fr, x.X, nil)
+	case *ast.SelectorExpr:
+		s, ok := sp.info.Selections[x]
+		if !ok || s.Kind() != types.FieldVal || len(s.Index()) != 1 || !sp.perLoginType(sp.info.TypeOf(x.X)) {
+			return false
+		}
+		if root, ok := rootObj(sp.info, x.X).(*types.Var); !ok || isPkgVar(root) {
+			return false
+		}
+		f, ok := s.Obj().(*types.Var)
+		return ok && sp.builtField(f)
+	case *ast.Ident:
+		v, ok := sp.info.Uses[x].(*types.Var)
+		if !ok || isPkgVar(v) || fr == nil || fr.fn == nil {
+			return false
+		}
+		srcs, addressed := sp.fo.held(fr, v, x, nil)
+		if addressed || len(srcs) == 0 {
+			return false
+		}
+		inLogin := false
+		if sig := funcType(sp.info, fr.decl); sig != nil && sig.Recv() != nil {
+			inLogin = sp.perLoginType(sig.Recv().Type())
+		}
+		for _, s := range srcs {
+			ok := false
+			sp.fo.follow(s, func(fr *frame, e ast.Expr) {
+				ok = inLogin && sp.built(e) || sp.loginClient(fr, e, nil)
+			}, func(fr *frame, c *ast.CallExpr, idx int) {
+				ok = inLogin && sp.builtCall(c)
+			})
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// perLoginType reports whether t is one of the bridge's types that exist once per login: a NetworkAPI
+// or a LoginProcess.
+func (sp *sharedPool) perLoginType(t types.Type) bool {
+	if t == nil || sp.pi.bridgev2 == nil {
+		return false
+	}
+	for _, name := range []string{"NetworkAPI", "LoginProcess"} {
+		if implements(t, ifaceIn(sp.pi.bridgev2, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// builtField reports whether everything the package stores in the field is a value it builds, so it
+// isn't shared with anything else.
+func (sp *sharedPool) builtField(f *types.Var) bool {
+	fw := sp.fields[f]
+	if f.Pkg() != sp.pass.Pkg || fw == nil || fw.opaque || len(fw.srcs) == 0 {
+		return false
+	}
+	built := false
+	for _, s := range fw.srcs {
+		switch {
+		case s.zero:
+			continue
+		case s.unknown:
+			return false
+		case s.expr != nil:
+			if isNilIdent(sp.info, s.expr) {
+				continue
+			}
+			if !sp.built(s.expr) {
+				return false
+			}
+		case s.call != nil:
+			if !sp.builtCall(s.call) {
+				return false
+			}
+		default:
+			return false
+		}
+		built = true
+	}
+	return built
+}
+
+// built reports whether e is a new value: a composite literal, its address, or what a function (not a
+// method) returns.
+func (sp *sharedPool) built(e ast.Expr) bool {
+	if compositeOf(e) != nil {
+		return true
+	}
+	call, ok := unparen(e).(*ast.CallExpr)
+	return ok && sp.builtCall(call)
+}
+
+func (sp *sharedPool) builtCall(call *ast.CallExpr) bool {
+	f, ok := calleeObj(sp.info, call).(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := f.Type().(*types.Signature)
+	return ok && sig.Recv() == nil && sig.Results().Len() > 0
+}
+
+// derefStruct returns the struct t is, or points to.
+func derefStruct(t types.Type) (*types.Struct, bool) {
+	if p, ok := types.Unalias(t).Underlying().(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	st, ok := types.Unalias(t).Underlying().(*types.Struct)
+	return st, ok
+}
+
+// exposesPool reports whether the package hands out an *http.Client, *http.Transport or http.RoundTripper
+// from an exported function or method, which a bridge could give its own transport.
+func exposesPool(pkg *types.Package) bool {
+	exposes := func(f *types.Func) bool {
+		if !f.Exported() {
+			return false
+		}
+		res := f.Type().(*types.Signature).Results()
+		for i := 0; i < res.Len(); i++ {
+			if isPoolType(res.At(i).Type()) {
+				return true
+			}
+		}
+		return false
+	}
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		switch obj := scope.Lookup(name).(type) {
+		case *types.Func:
+			if exposes(obj) {
+				return true
+			}
+		case *types.TypeName:
+			named, ok := types.Unalias(obj.Type()).(*types.Named)
+			if !ok {
+				continue
+			}
+			for m := range named.Methods() {
+				if exposes(m) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isPoolType(t types.Type) bool {
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		return isNamed(p.Elem(), "net/http", "Client") || isNamed(p.Elem(), "net/http", "Transport")
+	}
+	return isNamed(t, "net/http", "RoundTripper")
+}
+
+// fromRecv reports whether v, read in fr, is the receiver of the function the check started in, followed
+// back through the receivers and arguments of the helpers that were entered.
+func (sp *sharedPool) fromRecv(fr *frame, v *types.Var) bool {
+	for fr != nil && fr.decl != nil && v != nil {
+		sig := funcType(sp.info, fr.decl)
+		if sig == nil {
+			return false
+		}
+		switch arg, isArg := fr.args[v]; {
+		case sig.Recv() != nil && sig.Recv() == v:
+			if fr.caller == nil {
+				return true
+			}
+			sel, ok := unparen(fr.call.Fun).(*ast.SelectorExpr)
+			if !ok {
+				return false
+			}
+			v, _ = rootObj(sp.info, sel.X).(*types.Var)
+		case isArg && fr.caller != nil:
+			v, _ = rootObj(sp.info, arg).(*types.Var)
+		default:
+			return false
+		}
+		fr = fr.caller
+	}
+	return false
+}
+
+// requestParam returns the index of the parameter of the function in fr that the request e is, followed
+// through locals and WithContext and Clone, or -1.
+func (sp *sharedPool) requestParam(fr *frame, e ast.Expr) int {
+	if fr == nil || fr.fn == nil || fr.fn != fr.decl || fr.caller != nil {
+		return -1
+	}
+	switch x := unparen(e).(type) {
+	case *ast.Ident:
+		v, ok := sp.info.Uses[x].(*types.Var)
+		if !ok || isPkgVar(v) {
+			return -1
+		}
+		srcs, addressed := sp.fo.held(fr, v, x, nil)
+		if addressed || len(srcs) == 0 {
+			return -1
+		}
+		idx := -1
+		for _, s := range srcs {
+			i := -1
+			if s.unknown && s.node == nil && s.fr == fr {
+				i = paramIndex(sp.info, fr.decl, v)
+			} else {
+				sp.fo.follow(s, func(inner *frame, e ast.Expr) {
+					if inner == fr {
+						i = sp.requestParam(fr, e)
+					}
+				}, func(*frame, *ast.CallExpr, int) {})
+			}
+			if i < 0 || idx >= 0 && i != idx {
+				return -1
+			}
+			idx = i
+		}
+		return idx
+	case *ast.CallExpr:
+		obj := calleeObj(sp.info, x)
+		if sel, ok := unparen(x.Fun).(*ast.SelectorExpr); ok && isPkgFunc(obj, "net/http", "WithContext", "Clone") && isNamed(recvType(obj), "net/http", "Request") {
+			return sp.requestParam(fr, sel.X)
+		}
+	}
+	return -1
 }
 
 // calleeName names a function as a caller writes it: pkg.Func, or Type.Method.
@@ -312,6 +784,7 @@ func (sp *sharedPool) reset() {
 	sp.why = ""
 	sp.params = nil
 	sp.paramWhat = ""
+	sp.instRoot, sp.instFrame = nil, nil
 }
 
 // scanWrites records what the package writes to struct fields, its own and other packages', and the
@@ -495,7 +968,8 @@ func (sp *sharedPool) field(f *types.Var, expr func(fr *frame, e ast.Expr) poolK
 		return r.kind
 	}
 	fw := sp.fields[f]
-	if f.Pkg() != sp.pass.Pkg || fw == nil || fw.opaque || sp.visiting[f] {
+	// A bridge can set an exported field of a library's struct, which the library doesn't see.
+	if f.Pkg() != sp.pass.Pkg || fw == nil || fw.opaque || sp.visiting[f] || sp.lib && f.Exported() {
 		return poolUnknown
 	}
 	sp.visiting[f] = true
@@ -569,7 +1043,7 @@ func (sp *sharedPool) client(fr *frame, e ast.Expr) poolKind {
 // pkgVar is what a package-level client or transport of the package is: one value shared by every
 // login on the process.
 func (sp *sharedPool) pkgVar(v *types.Var) poolKind {
-	if v.Pkg() != sp.pass.Pkg {
+	if v.Pkg() != sp.pass.Pkg || sp.lib && v.Exported() {
 		return poolUnknown
 	}
 	if pv := sp.pi.pkgVar(v); pv.init == nil && !pv.changed {
@@ -898,11 +1372,18 @@ func (sp *sharedPool) instance(fr *frame, e ast.Expr) bool {
 		if !ok || s.Kind() != types.FieldVal {
 			return false
 		}
-		if root, ok := rootObj(sp.info, x).(*types.Var); ok && isPkgVar(root) {
+		root, _ := rootObj(sp.info, x).(*types.Var)
+		if root != nil && isPkgVar(root) {
 			return false
 		}
 		f, ok := s.Obj().(*types.Var)
-		return ok && sp.setAtRuntime(f)
+		if !ok || !sp.setAtRuntime(f) {
+			return false
+		}
+		if sp.instRoot == nil {
+			sp.instRoot, sp.instFrame = root, fr
+		}
+		return true
 	case *ast.Ident:
 		v, ok := sp.info.Uses[x].(*types.Var)
 		if !ok || isPkgVar(v) || fr == nil || fr.fn == nil {
